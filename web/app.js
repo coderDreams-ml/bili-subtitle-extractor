@@ -1,0 +1,874 @@
+(() => {
+  "use strict";
+
+  const EXACT_BV_RE = /^BV[a-zA-Z0-9]{10}$/;
+  const VIDEO_PATH_BV_RE = /\/video\/(BV[a-zA-Z0-9]{10})(?![a-zA-Z0-9])/;
+  const BOUNDED_BV_RE = /(?<![a-zA-Z0-9])(BV[a-zA-Z0-9]{10})(?![a-zA-Z0-9])/;
+
+  const TYPE_LABELS = {
+    bvid: "纯 BV 号",
+    url: "完整链接",
+    text: "文本提取",
+  };
+
+  const SOURCE_LABELS = {
+    bilibili_subtitle: "官方 / AI 字幕",
+    asr_siliconflow: "ASR 语音转写",
+  };
+
+  const state = {
+    lastExtracted: null,
+    results: [],
+    activeResultIdx: 0,
+    activeView: "txt",
+    folderToken: "",
+    folderName: "",
+    toastTimer: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  // DOM 引用
+  const els = {
+    versionPill: $("versionPill"),
+    ytdlpPill: $("ytdlpPill"),
+    bvRawInput: $("bvRawInput"),
+    autoLinkBv: $("autoLinkBv"),
+    btnPasteBv: $("btnPasteBv"),
+    btnClearBv: $("btnClearBv"),
+    btnExtractBv: $("btnExtractBv"),
+    bvFeedback: $("bvFeedback"),
+    bvResultBox: $("bvResultBox"),
+    bvInputTypeBadge: $("bvInputTypeBadge"),
+    bvPageBadge: $("bvPageBadge"),
+    bvSyncBadge: $("bvSyncBadge"),
+    bvOutputValue: $("bvOutputValue"),
+    btnCopyBv: $("btnCopyBv"),
+    btnUseBv: $("btnUseBv"),
+    bvCanonicalLink: $("bvCanonicalLink"),
+    btnCopyCanonical: $("btnCopyCanonical"),
+    extractCard: $("extractCard"),
+    targetInput: $("targetInput"),
+    targetParsedHint: $("targetParsedHint"),
+    btnQueryInfo: $("btnQueryInfo"),
+    btnExtractSub: $("btnExtractSub"),
+    pageSelect: $("pageSelect"),
+    folderPicker: $("folderPicker"),
+    selectedFolderLabel: $("selectedFolderLabel"),
+    btnPickFolder: $("btnPickFolder"),
+    btnClearFolder: $("btnClearFolder"),
+    videoInfoPanel: $("videoInfoPanel"),
+    videoTitle: $("videoTitle"),
+    videoMetaLine: $("videoMetaLine"),
+    videoBvidBadge: $("videoBvidBadge"),
+    videoPageList: $("videoPageList"),
+    asrKeyInput: $("asrKeyInput"),
+    btnToggleAsrKey: $("btnToggleAsrKey"),
+    asrKeyEnvHint: $("asrKeyEnvHint"),
+    asrModelInput: $("asrModelInput"),
+    proxyInput: $("proxyInput"),
+    proxyEnvHint: $("proxyEnvHint"),
+    useCacheInput: $("useCacheInput"),
+    useYtdlpInput: $("useYtdlpInput"),
+    noSslVerifyInput: $("noSslVerifyInput"),
+    extractFeedback: $("extractFeedback"),
+    logPanel: $("logPanel"),
+    logContent: $("logContent"),
+    resultCard: $("resultCard"),
+    resultMetaBar: $("resultMetaBar"),
+    resultPageTabs: $("resultPageTabs"),
+    resultStats: $("resultStats"),
+    resultPreview: $("resultPreview"),
+    btnCopyResult: $("btnCopyResult"),
+    btnDownloadSrt: $("btnDownloadSrt"),
+    btnDownloadTxt: $("btnDownloadTxt"),
+    btnDownloadJson: $("btnDownloadJson"),
+    btnRefreshHistory: $("btnRefreshHistory"),
+    historyEmpty: $("historyEmpty"),
+    historyList: $("historyList"),
+    toast: $("toast"),
+  };
+
+  function showToast(message) {
+    els.toast.textContent = message;
+    els.toast.classList.remove("hidden");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      els.toast.classList.add("hidden");
+    }, 2200);
+  }
+
+  function setFeedback(el, type, message) {
+    if (!message) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      el.className = "inline-feedback hidden";
+      return;
+    }
+    el.className = `inline-feedback is-${type}`;
+    el.textContent = message;
+  }
+
+  function formatDuration(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function formatTimeAgo(unixSec) {
+    if (!unixSec) return "";
+    const date = new Date(unixSec * 1000);
+    return date.toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  async function copyText(text, successMsg) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(successMsg || "已复制到剪贴板");
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+        showToast(successMsg || "已复制到剪贴板");
+      } catch {
+        showToast("复制失败，请手动选择复制");
+      }
+      document.body.removeChild(ta);
+    }
+  }
+
+  async function apiJson(url, options) {
+    const resp = await fetch(url, options);
+    let data;
+    try {
+      data = await resp.json();
+    } catch {
+      throw new Error(`服务返回了非 JSON 响应 (HTTP ${resp.status})`);
+    }
+    if (!resp.ok || data.ok === false) {
+      throw new Error(data.error || `请求失败 (HTTP ${resp.status})`);
+    }
+    return data;
+  }
+
+  // 前端即时解析 BV 号（与后端 parse_video_input 规则保持一致）
+  function parseVideoInputLocal(raw) {
+    const text = (raw || "").trim();
+    if (!text) return null;
+
+    if (EXACT_BV_RE.test(text)) {
+      return {
+        bvid: text,
+        input_type: "bvid",
+        page: null,
+        canonical_url: `https://www.bilibili.com/video/${text}`,
+      };
+    }
+
+    const lower = text.toLowerCase();
+    const looksLikeUrl =
+      text.startsWith("http://") ||
+      text.startsWith("https://") ||
+      lower.includes("bilibili.com/") ||
+      lower.includes("b23.tv/");
+
+    const extractPage = (str) => {
+      try {
+        const u = new URL(str);
+        const p = u.searchParams.get("p");
+        if (p && /^\d+$/.test(p.trim())) {
+          const num = parseInt(p.trim(), 10);
+          return num >= 1 ? num : null;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    };
+
+    const mPath = text.match(VIDEO_PATH_BV_RE);
+    if (mPath) {
+      const bvid = mPath[1];
+      return {
+        bvid,
+        input_type: "url",
+        page: looksLikeUrl ? extractPage(text) : null,
+        canonical_url: `https://www.bilibili.com/video/${bvid}`,
+      };
+    }
+
+    const mAny = text.match(BOUNDED_BV_RE);
+    if (mAny) {
+      const bvid = mAny[1];
+      return {
+        bvid,
+        input_type: looksLikeUrl ? "url" : "text",
+        page: looksLikeUrl ? extractPage(text) : null,
+        canonical_url: `https://www.bilibili.com/video/${bvid}`,
+      };
+    }
+
+    return { error: lower.includes("b23.tv/") ? "暂不自动展开 b23.tv 短链接，请粘贴完整链接或 BV 号" : "未检测到有效的 BV 号" };
+  }
+
+  function syncExtractedToTarget(result, isAuto) {
+    if (!result || !result.bvid) return;
+    els.targetInput.value = result.bvid;
+    const pageTip = result.page ? `，检测到分P P${result.page}` : "";
+    els.targetParsedHint.textContent = `${isAuto ? "已从提取模块自动联动" : "已同步"} BV 号: ${result.bvid}${pageTip}`;
+    els.targetParsedHint.className = "field-subhint is-ok";
+    if (result.page) {
+      const pStr = String(result.page);
+      if (![...els.pageSelect.options].some((o) => o.value === pStr)) {
+        const opt = document.createElement("option");
+        opt.value = pStr;
+        opt.textContent = `第 ${pStr}P（来自链接参数）`;
+        els.pageSelect.insertBefore(opt, els.pageSelect.lastElementChild);
+      }
+      els.pageSelect.value = pStr;
+    }
+  }
+
+  function updateLinkUi() {
+    const linked = Boolean(els.autoLinkBv.checked && state.lastExtracted);
+    els.bvSyncBadge.classList.toggle("hidden", !linked);
+    els.btnUseBv.classList.toggle("hidden", els.autoLinkBv.checked);
+  }
+
+  function renderBvResult(result) {
+    state.lastExtracted = result;
+    els.bvInputTypeBadge.textContent = TYPE_LABELS[result.input_type] || "已解析";
+    if (result.page) {
+      els.bvPageBadge.textContent = `检测到分P: P${result.page}`;
+      els.bvPageBadge.classList.remove("hidden");
+    } else {
+      els.bvPageBadge.classList.add("hidden");
+    }
+    els.bvOutputValue.textContent = result.bvid;
+    els.bvCanonicalLink.textContent = result.canonical_url;
+    els.bvCanonicalLink.href = result.canonical_url;
+    els.bvResultBox.classList.remove("hidden");
+    if (els.autoLinkBv.checked) {
+      syncExtractedToTarget(result, true);
+    }
+    updateLinkUi();
+  }
+
+  function hideBvResult() {
+    state.lastExtracted = null;
+    els.bvResultBox.classList.add("hidden");
+    updateLinkUi();
+  }
+
+  function updateTargetHint() {
+    const raw = els.targetInput.value.trim();
+    if (!raw) {
+      els.targetParsedHint.textContent = "";
+      els.targetParsedHint.className = "field-subhint";
+      return;
+    }
+    const parsed = parseVideoInputLocal(raw);
+    if (!parsed || parsed.error) {
+      els.targetParsedHint.textContent = parsed ? parsed.error : "";
+      els.targetParsedHint.className = "field-subhint is-error";
+      return;
+    }
+    const pageTip = parsed.page ? `，检测到分P P${parsed.page}` : "";
+    els.targetParsedHint.textContent = `将使用 BV 号: ${parsed.bvid}${pageTip}`;
+    els.targetParsedHint.className = "field-subhint is-ok";
+  }
+
+  // 通过后端校验提取 BV 号
+  async function extractBvViaApi() {
+    const raw = els.bvRawInput.value.trim();
+    if (!raw) {
+      hideBvResult();
+      setFeedback(els.bvFeedback, "error", "请先输入 BV 号或完整 B站视频链接。");
+      return;
+    }
+    els.btnExtractBv.disabled = true;
+    try {
+      const data = await apiJson("/api/extract-bvid", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: raw }),
+      });
+      setFeedback(els.bvFeedback, "", "");
+      renderBvResult(data);
+    } catch (err) {
+      hideBvResult();
+      setFeedback(els.bvFeedback, "error", err.message);
+    } finally {
+      els.btnExtractBv.disabled = false;
+    }
+  }
+
+  function handleBvLiveInput() {
+    const raw = els.bvRawInput.value.trim();
+    if (!raw) {
+      setFeedback(els.bvFeedback, "", "");
+      hideBvResult();
+      return;
+    }
+    const parsed = parseVideoInputLocal(raw);
+    if (!parsed) {
+      hideBvResult();
+      return;
+    }
+    if (parsed.error) {
+      hideBvResult();
+      setFeedback(els.bvFeedback, "error", parsed.error);
+      return;
+    }
+    setFeedback(els.bvFeedback, "", "");
+    renderBvResult(parsed);
+  }
+
+  function buildDownloadUrl(folderName, fileName, folderToken) {
+    const params = new URLSearchParams({
+      folder: folderName,
+      file: fileName,
+      folder_token: folderToken || "",
+    });
+    return `/api/download?${params.toString()}`;
+  }
+
+  function updateFolderPickerUi(hasError = false) {
+    const selected = Boolean(state.folderToken);
+    els.folderPicker.classList.toggle("is-selected", selected);
+    els.folderPicker.classList.toggle("is-error", hasError);
+    if (selected) {
+      els.selectedFolderLabel.textContent = state.folderName || "已选择文件夹";
+      els.selectedFolderLabel.classList.remove("is-empty");
+      els.btnPickFolder.textContent = "重新选择";
+      els.btnClearFolder.classList.remove("hidden");
+    } else {
+      els.selectedFolderLabel.textContent = "未选择文件夹";
+      els.selectedFolderLabel.classList.add("is-empty");
+      els.btnPickFolder.textContent = "选择文件夹";
+      els.btnClearFolder.classList.add("hidden");
+    }
+  }
+
+  function clearSelectedFolder() {
+    state.folderToken = "";
+    state.folderName = "";
+    updateFolderPickerUi(false);
+    els.historyEmpty.textContent = "选择输出文件夹后，可在此查看或刷新已保存的字幕记录。";
+    els.historyEmpty.classList.remove("hidden");
+    els.historyList.classList.add("hidden");
+    els.historyList.textContent = "";
+  }
+
+  function renderVideoInfo(video) {
+    els.videoTitle.textContent = video.title || "未知标题";
+    els.videoMetaLine.textContent = `UP主：${video.author || "未知"} · 共 ${video.page_count} P · 总时长 ${formatDuration(video.duration)}`;
+    els.videoBvidBadge.textContent = video.bvid;
+
+    // 重建分P下拉框
+    const prevValue = els.pageSelect.value;
+    els.pageSelect.textContent = "";
+    for (const p of video.pages) {
+      const opt = document.createElement("option");
+      opt.value = String(p.page);
+      const subFlag = p.has_subtitle ? "有字幕" : "无字幕/需ASR";
+      opt.textContent = `P${p.page}: ${p.part} (${formatDuration(p.duration)}, ${subFlag})`;
+      els.pageSelect.appendChild(opt);
+    }
+    const allOpt = document.createElement("option");
+    allOpt.value = "all";
+    allOpt.textContent = `全部分P（共 ${video.pages.length} P）`;
+    els.pageSelect.appendChild(allOpt);
+    if ([...els.pageSelect.options].some((o) => o.value === prevValue)) {
+      els.pageSelect.value = prevValue;
+    } else if (video.pages.length > 0) {
+      els.pageSelect.value = String(video.pages[0].page);
+    }
+
+    // 渲染分P字幕列表
+    els.videoPageList.textContent = "";
+    for (const p of video.pages) {
+      const row = document.createElement("div");
+      row.className = "page-item";
+
+      const title = document.createElement("span");
+      title.className = "page-item-title";
+      title.textContent = `P${p.page} · ${p.part} (${formatDuration(p.duration)})`;
+      row.appendChild(title);
+
+      const subsWrap = document.createElement("div");
+      subsWrap.className = "page-item-subs";
+      if (p.subtitles && p.subtitles.length > 0) {
+        for (const s of p.subtitles) {
+          const badge = document.createElement("span");
+          badge.className = s.is_best ? "badge badge-green" : "badge badge-neutral";
+          badge.textContent = s.is_best ? `${s.lan_doc}（推荐）` : s.lan_doc;
+          subsWrap.appendChild(badge);
+        }
+      } else {
+        const badge = document.createElement("span");
+        badge.className = "badge badge-amber";
+        badge.textContent = "无字幕 → 需 ASR";
+        subsWrap.appendChild(badge);
+      }
+      row.appendChild(subsWrap);
+      els.videoPageList.appendChild(row);
+    }
+
+    els.videoInfoPanel.classList.remove("hidden");
+  }
+
+  function getActiveResult() {
+    return state.results[state.activeResultIdx] || null;
+  }
+
+  function getActiveContentText(item) {
+    if (!item) return "";
+    if (state.activeView === "srt") return item.srt || "";
+    if (state.activeView === "json") return JSON.stringify(item.metadata || {}, null, 2);
+    return item.txt || "";
+  }
+
+  function renderResultCard() {
+    const item = getActiveResult();
+    if (!item) {
+      els.resultCard.classList.add("hidden");
+      return;
+    }
+
+    const meta = item.metadata || {};
+    els.resultCard.classList.remove("hidden");
+
+    // 元信息栏
+    els.resultMetaBar.textContent = "";
+    const addBadge = (text, cls) => {
+      const span = document.createElement("span");
+      span.className = `badge ${cls}`;
+      span.textContent = text;
+      els.resultMetaBar.appendChild(span);
+    };
+    const addText = (text) => {
+      const span = document.createElement("span");
+      span.textContent = text;
+      els.resultMetaBar.appendChild(span);
+    };
+
+    addBadge(meta.bvid || "未知BV", "badge-blue mono");
+    addBadge(`P${meta.page || 1}`, "badge-neutral");
+    const srcText = SOURCE_LABELS[meta.source] || meta.source || "未知来源";
+    addBadge(srcText, meta.source === "bilibili_subtitle" ? "badge-green" : "badge-amber");
+    if (item.cached) {
+      addBadge("缓存命中", "badge-pink");
+    }
+    if (meta.subtitle_lang) {
+      addText(`轨道：${meta.subtitle_lang}`);
+    }
+    addText(`${meta.title || ""} · UP：${meta.author || "未知"}`);
+
+    // 分P标签切换
+    if (state.results.length > 1) {
+      els.resultPageTabs.classList.remove("hidden");
+      els.resultPageTabs.textContent = "";
+      state.results.forEach((r, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = idx === state.activeResultIdx ? "page-tab-btn active" : "page-tab-btn";
+        const rMeta = r.metadata || {};
+        btn.textContent = `P${rMeta.page || idx + 1} · ${(rMeta.part || "").slice(0, 18)}`;
+        btn.addEventListener("click", () => {
+          state.activeResultIdx = idx;
+          renderResultCard();
+        });
+        els.resultPageTabs.appendChild(btn);
+      });
+    } else {
+      els.resultPageTabs.classList.add("hidden");
+    }
+
+    // 视图 tab 状态
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      const isActive = btn.dataset.view === state.activeView;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-selected", String(isActive));
+    });
+
+    const content = getActiveContentText(item);
+    els.resultPreview.textContent = content || "（内容为空）";
+    els.resultStats.textContent = `${item.line_count || 0} 行 · ${item.char_count || 0} 字符`;
+
+    // 下载链接
+    els.btnDownloadSrt.href = buildDownloadUrl(item.folder_name, "subtitle.srt", state.folderToken);
+    els.btnDownloadTxt.href = buildDownloadUrl(item.folder_name, "subtitle.txt", state.folderToken);
+    els.btnDownloadJson.href = buildDownloadUrl(item.folder_name, "metadata.json", state.folderToken);
+    els.btnDownloadSrt.classList.toggle("hidden", !item.has_srt || !state.folderToken);
+    els.btnDownloadTxt.classList.toggle("hidden", !item.has_txt || !state.folderToken);
+    els.btnDownloadJson.classList.toggle("hidden", !state.folderToken);
+  }
+
+  async function loadConfig() {
+    try {
+      const cfg = await apiJson("/api/config");
+      els.versionPill.textContent = `v${cfg.version}`;
+      els.asrModelInput.value = cfg.default_asr_model;
+
+      els.ytdlpPill.textContent = cfg.ytdlp_available ? "yt-dlp 已就绪" : "yt-dlp 未安装（可选）";
+      if (cfg.ytdlp_available) {
+        els.ytdlpPill.classList.add("is-ok");
+      }
+
+      if (cfg.has_env_asr_key) {
+        els.asrKeyEnvHint.textContent = "已检测到环境变量 SILICONFLOW_API_KEY（留空即可直接使用）";
+        els.asrKeyEnvHint.classList.add("is-ok");
+      }
+      if (cfg.has_env_proxy) {
+        els.proxyEnvHint.textContent = "已检测到环境变量 BILI_PROXY（留空即可直接使用）";
+        els.proxyEnvHint.classList.add("is-ok");
+      }
+    } catch (err) {
+      els.ytdlpPill.textContent = "服务状态未知";
+      showToast(`读取配置失败: ${err.message}`);
+    }
+  }
+
+  async function handlePickFolder() {
+    els.btnPickFolder.disabled = true;
+    els.btnClearFolder.disabled = true;
+    const prevText = els.btnPickFolder.textContent;
+    els.btnPickFolder.textContent = "等待选择…";
+    try {
+      const data = await apiJson("/api/select-folder", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (data.cancelled) {
+        showToast("已取消选择文件夹");
+        return;
+      }
+      state.folderToken = data.folder_token;
+      state.folderName = data.folder_name;
+      updateFolderPickerUi(false);
+      showToast(`已选择输出文件夹：${state.folderName}`);
+      await loadHistory(false);
+    } catch (err) {
+      els.btnPickFolder.textContent = prevText;
+      showToast(err.message);
+    } finally {
+      els.btnPickFolder.disabled = false;
+      els.btnClearFolder.disabled = false;
+      updateFolderPickerUi(false);
+    }
+  }
+
+  function handleTokenInvalidError(message) {
+    if (message && message.includes("重新选择")) {
+      clearSelectedFolder();
+      updateFolderPickerUi(true);
+    }
+  }
+
+  async function loadHistory(isManual = false) {
+    if (!state.folderToken) {
+      els.historyEmpty.textContent = "选择输出文件夹后，可在此查看或刷新已保存的字幕记录。";
+      els.historyEmpty.classList.remove("hidden");
+      els.historyList.classList.add("hidden");
+      els.historyList.textContent = "";
+      if (isManual) {
+        updateFolderPickerUi(true);
+        showToast("请先选择输出文件夹");
+        els.btnPickFolder.focus();
+      }
+      return;
+    }
+    const params = new URLSearchParams({ folder_token: state.folderToken });
+    try {
+      const data = await apiJson(`/api/history?${params.toString()}`);
+      const items = data.items || [];
+      if (items.length === 0) {
+        els.historyEmpty.textContent = "该输出文件夹下暂无已保存的字幕记录。";
+        els.historyEmpty.classList.remove("hidden");
+        els.historyList.classList.add("hidden");
+        els.historyList.textContent = "";
+        return;
+      }
+      els.historyEmpty.classList.add("hidden");
+      els.historyList.classList.remove("hidden");
+      els.historyList.textContent = "";
+
+      for (const it of items) {
+        const row = document.createElement("div");
+        row.className = "history-item";
+
+        const main = document.createElement("div");
+        main.className = "history-item-main";
+
+        const title = document.createElement("div");
+        title.className = "history-item-title";
+        title.textContent = `${it.title || it.folder_name}`;
+        main.appendChild(title);
+
+        const meta = document.createElement("div");
+        meta.className = "history-item-meta";
+        const bvBadge = document.createElement("span");
+        bvBadge.className = "badge badge-blue mono";
+        bvBadge.textContent = it.bvid || "—";
+        meta.appendChild(bvBadge);
+
+        const pBadge = document.createElement("span");
+        pBadge.className = "badge badge-neutral";
+        pBadge.textContent = `P${it.page || 1}`;
+        meta.appendChild(pBadge);
+
+        const srcBadge = document.createElement("span");
+        srcBadge.className = it.source === "bilibili_subtitle" ? "badge badge-green" : "badge badge-amber";
+        srcBadge.textContent = SOURCE_LABELS[it.source] || it.source || "未知";
+        meta.appendChild(srcBadge);
+
+        const extra = document.createElement("span");
+        extra.textContent = `${it.author || "未知UP"} · ${formatTimeAgo(it.updated_at)}`;
+        meta.appendChild(extra);
+        main.appendChild(meta);
+
+        const actions = document.createElement("div");
+        actions.className = "history-item-actions";
+
+        const viewBtn = document.createElement("button");
+        viewBtn.type = "button";
+        viewBtn.className = "btn btn-secondary btn-sm";
+        viewBtn.textContent = "查看";
+        viewBtn.addEventListener("click", () => openHistoryItem(it.folder_name));
+        actions.appendChild(viewBtn);
+
+        row.appendChild(main);
+        row.appendChild(actions);
+        els.historyList.appendChild(row);
+      }
+    } catch (err) {
+      handleTokenInvalidError(err.message);
+      if (isManual) {
+        showToast(`刷新历史失败: ${err.message}`);
+      }
+    }
+  }
+
+  async function openHistoryItem(folderName) {
+    const params = new URLSearchParams({ folder: folderName, folder_token: state.folderToken });
+    try {
+      const data = await apiJson(`/api/history/item?${params.toString()}`);
+      state.results = [data.item];
+      state.activeResultIdx = 0;
+      renderResultCard();
+      els.resultCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+      handleTokenInvalidError(err.message);
+      showToast(`打开记录失败: ${err.message}`);
+    }
+  }
+
+  async function handleQueryVideoInfo() {
+    const raw = els.targetInput.value.trim();
+    if (!raw) {
+      setFeedback(els.extractFeedback, "error", "请先输入 BV 号或 B站视频链接。");
+      return;
+    }
+
+    els.btnQueryInfo.disabled = true;
+    els.btnExtractSub.disabled = true;
+    setFeedback(els.extractFeedback, "info", "正在查询视频信息与字幕轨道…");
+    try {
+      const data = await apiJson("/api/video-info", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          input: raw,
+          proxy: els.proxyInput.value.trim(),
+          ssl_verify: !els.noSslVerifyInput.checked,
+        }),
+      });
+      renderVideoInfo(data.video);
+      if (data.parsed && data.parsed.page) {
+        const pageStr = String(data.parsed.page);
+        if ([...els.pageSelect.options].some((o) => o.value === pageStr)) {
+          els.pageSelect.value = pageStr;
+        }
+      }
+      setFeedback(els.extractFeedback, "success", `查询成功：${data.video.bvid}（共 ${data.video.page_count} 个分P）`);
+    } catch (err) {
+      setFeedback(els.extractFeedback, "error", err.message);
+    } finally {
+      els.btnQueryInfo.disabled = false;
+      els.btnExtractSub.disabled = false;
+    }
+  }
+
+  async function handleExtractSubtitle() {
+    const raw = els.targetInput.value.trim();
+    if (!raw) {
+      setFeedback(els.extractFeedback, "error", "请先输入 BV 号或 B站视频链接。");
+      els.targetInput.focus();
+      return;
+    }
+
+    if (!state.folderToken) {
+      setFeedback(els.extractFeedback, "error", "请先选择输出文件夹（必选）。");
+      updateFolderPickerUi(true);
+      els.btnPickFolder.focus();
+      return;
+    }
+
+    els.btnQueryInfo.disabled = true;
+    els.btnExtractSub.disabled = true;
+    setFeedback(els.extractFeedback, "info", "正在提取字幕，若需 ASR 转写可能需要数十秒，请稍候…");
+    els.logPanel.classList.add("hidden");
+
+    try {
+      const payload = {
+        input: raw,
+        page: els.pageSelect.value,
+        folder_token: state.folderToken,
+        asr_key: els.asrKeyInput.value.trim(),
+        asr_model: els.asrModelInput.value.trim(),
+        proxy: els.proxyInput.value.trim(),
+        use_ytdlp: els.useYtdlpInput.checked,
+        ssl_verify: !els.noSslVerifyInput.checked,
+        use_cache: els.useCacheInput.checked,
+      };
+      const data = await apiJson("/api/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      els.logContent.textContent = (data.logs || []).join("\n");
+      els.logPanel.classList.remove("hidden");
+      setFeedback(els.extractFeedback, "success", `提取完成，共处理 ${data.results.length} 个分P。`);
+
+      state.results = data.results || [];
+      state.activeResultIdx = 0;
+      renderResultCard();
+      await loadHistory(false);
+    } catch (err) {
+      handleTokenInvalidError(err.message);
+      setFeedback(els.extractFeedback, "error", err.message);
+    } finally {
+      els.btnQueryInfo.disabled = false;
+      els.btnExtractSub.disabled = false;
+    }
+  }
+
+  // 事件绑定
+  els.bvRawInput.addEventListener("input", handleBvLiveInput);
+  els.bvRawInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      extractBvViaApi();
+    }
+  });
+  els.btnExtractBv.addEventListener("click", extractBvViaApi);
+
+  els.autoLinkBv.addEventListener("change", () => {
+    if (els.autoLinkBv.checked && state.lastExtracted) {
+      syncExtractedToTarget(state.lastExtracted, true);
+      showToast(`已开启自动联动并同步 ${state.lastExtracted.bvid}`);
+    } else if (!els.autoLinkBv.checked) {
+      showToast("已关闭自动联动，BV 号提取模块当前独立运行");
+    }
+    updateLinkUi();
+  });
+
+  els.btnPasteBv.addEventListener("click", async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      els.bvRawInput.value = text;
+      handleBvLiveInput();
+    } catch {
+      showToast("浏览器未授权读取剪贴板，请直接按 Ctrl+V 粘贴");
+      els.bvRawInput.focus();
+    }
+  });
+
+  els.btnClearBv.addEventListener("click", () => {
+    els.bvRawInput.value = "";
+    hideBvResult();
+    setFeedback(els.bvFeedback, "", "");
+    els.bvRawInput.focus();
+  });
+
+  els.btnCopyBv.addEventListener("click", () => {
+    if (state.lastExtracted) {
+      copyText(state.lastExtracted.bvid, `已复制 BV 号: ${state.lastExtracted.bvid}`);
+    }
+  });
+
+  els.btnCopyCanonical.addEventListener("click", () => {
+    if (state.lastExtracted) {
+      copyText(state.lastExtracted.canonical_url, "已复制纯净视频链接");
+    }
+  });
+
+  els.btnUseBv.addEventListener("click", () => {
+    if (!state.lastExtracted) return;
+    syncExtractedToTarget(state.lastExtracted, false);
+    showToast(`已同步 ${state.lastExtracted.bvid}`);
+    els.extractCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+
+  els.targetInput.addEventListener("input", updateTargetHint);
+  els.targetInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleQueryVideoInfo();
+    }
+  });
+
+  els.btnPickFolder.addEventListener("click", handlePickFolder);
+  els.btnClearFolder.addEventListener("click", clearSelectedFolder);
+
+  els.btnQueryInfo.addEventListener("click", handleQueryVideoInfo);
+  els.btnExtractSub.addEventListener("click", handleExtractSubtitle);
+
+  els.btnToggleAsrKey.addEventListener("click", () => {
+    const isPassword = els.asrKeyInput.type === "password";
+    els.asrKeyInput.type = isPassword ? "text" : "password";
+    els.btnToggleAsrKey.textContent = isPassword ? "隐藏" : "显示";
+  });
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeView = btn.dataset.view;
+      renderResultCard();
+    });
+  });
+
+  els.btnCopyResult.addEventListener("click", () => {
+    const item = getActiveResult();
+    if (!item) return;
+    const text = getActiveContentText(item);
+    if (!text) {
+      showToast("当前内容为空");
+      return;
+    }
+    copyText(text, `已复制 ${state.activeView.toUpperCase()} 内容`);
+  });
+
+  els.btnRefreshHistory.addEventListener("click", () => loadHistory(true));
+
+  // 初始化
+  updateLinkUi();
+  updateFolderPickerUi(false);
+  loadConfig();
+})();

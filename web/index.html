@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>B站字幕提取器</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <rect x="2.5" y="6.5" width="19" height="14" rx="4" stroke="currentColor" stroke-width="2"/>
+            <path d="M8 3.5L10.5 6.5M16 3.5L13.5 6.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            <path d="M7.5 13H12.5M7.5 16.5H16.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1>B站字幕提取器</h1>
+            <span class="version-pill" id="versionPill">v1.0.0</span>
+          </div>
+          <p class="brand-subtitle">粘贴完整链接自动提取 BV 号，获取官方/AI 字幕或通过 ASR 转写输出 SRT + TXT</p>
+        </div>
+      </div>
+      <div class="status-group">
+        <span class="status-pill status-neutral" id="envStdlibPill">零依赖内核</span>
+        <span class="status-pill status-neutral" id="ytdlpPill">检测 yt-dlp…</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- 模块 1：BV 号提取模块 -->
+      <section class="card" id="bvExtractorCard" aria-labelledby="bvModuleTitle">
+        <div class="card-header">
+          <div>
+            <div class="step-label">工具模块</div>
+            <h2 id="bvModuleTitle">BV 号提取模块</h2>
+          </div>
+          <div class="header-actions">
+            <label class="toggle-chip" title="开启后提取到的 BV 号会自动同步到下方字幕提取；关闭后仅独立提取和复制">
+              <input type="checkbox" id="autoLinkBv" checked>
+              <span>自动联动字幕提取</span>
+            </label>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnPasteBv">粘贴</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnClearBv">清空</button>
+          </div>
+        </div>
+
+        <p class="card-desc">
+          粘贴包含 tracking 参数的完整 B站视频链接、带 BV 号的任意文本，或直接输入 BV 号，自动解析出标准 12 位 BV 号。
+        </p>
+
+        <div class="input-row">
+          <input
+            type="text"
+            id="bvRawInput"
+            class="input mono-input"
+            placeholder="粘贴完整 B站视频链接、含 BV 号的文本或纯 BV 号"
+            autocomplete="off"
+            spellcheck="false"
+          >
+          <button type="button" class="btn btn-primary" id="btnExtractBv">提取 BV 号</button>
+        </div>
+
+        <div class="inline-feedback hidden" id="bvFeedback" role="status" aria-live="polite"></div>
+
+        <div class="bv-result hidden" id="bvResultBox">
+          <div class="bv-result-main">
+            <div class="bv-result-meta">
+              <span class="badge badge-blue" id="bvInputTypeBadge">完整链接</span>
+              <span class="badge badge-pink hidden" id="bvPageBadge">P1</span>
+              <span class="badge badge-green hidden" id="bvSyncBadge">已联动字幕提取</span>
+              <span class="bv-caption">已提取 BV 号</span>
+            </div>
+            <div class="bv-value-row">
+              <code class="bv-code" id="bvOutputValue"></code>
+              <div class="bv-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnCopyBv">复制 BV 号</button>
+                <button type="button" class="btn btn-accent btn-sm hidden" id="btnUseBv">同步到字幕提取</button>
+              </div>
+            </div>
+          </div>
+          <div class="bv-result-footer">
+            <span class="footer-label">纯净链接</span>
+            <a class="canonical-link" id="bvCanonicalLink" href="#" target="_blank" rel="noopener noreferrer"></a>
+            <button type="button" class="btn btn-link btn-sm" id="btnCopyCanonical">复制链接</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 模块 2：字幕提取 -->
+      <section class="card" id="extractCard" aria-labelledby="extractModuleTitle">
+        <div class="card-header">
+          <div>
+            <div class="step-label">主流程</div>
+            <h2 id="extractModuleTitle">字幕提取</h2>
+          </div>
+          <span class="hint-inline">直接输入 BV 号或完整链接均可</span>
+        </div>
+
+        <div class="form-grid">
+          <div class="field field-wide">
+            <label for="targetInput">BV 号 / 视频链接</label>
+            <div class="input-row">
+              <input
+                type="text"
+                id="targetInput"
+                class="input mono-input"
+                placeholder="输入 BV 号或完整 B站视频链接"
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button type="button" class="btn btn-secondary" id="btnQueryInfo">查询视频信息</button>
+              <button type="button" class="btn btn-primary" id="btnExtractSub">提取字幕</button>
+            </div>
+            <div class="field-subhint" id="targetParsedHint"></div>
+          </div>
+
+          <div class="field">
+            <label for="pageSelect">分P选择</label>
+            <select id="pageSelect" class="select">
+              <option value="1">第 1P（默认）</option>
+              <option value="all">全部分P</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="btnPickFolder">输出目录 <span class="required-mark" aria-hidden="true">*</span></label>
+            <div class="folder-picker" id="folderPicker">
+              <span class="folder-picker-text is-empty" id="selectedFolderLabel">未选择文件夹</span>
+              <div class="folder-picker-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnPickFolder">选择文件夹</button>
+                <button type="button" class="btn btn-ghost btn-sm hidden" id="btnClearFolder">清除</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 视频信息预览（查询后显示） -->
+        <div class="video-info-panel hidden" id="videoInfoPanel">
+          <div class="video-info-top">
+            <div>
+              <h3 id="videoTitle"></h3>
+              <div class="video-meta-line" id="videoMetaLine"></div>
+            </div>
+            <span class="badge badge-neutral mono" id="videoBvidBadge"></span>
+          </div>
+          <div class="page-list" id="videoPageList"></div>
+        </div>
+
+        <!-- 高级选项 -->
+        <details class="advanced-box" id="advancedBox">
+          <summary>高级选项（无字幕 ASR、代理、缓存、下载方式）</summary>
+          <div class="advanced-grid">
+            <div class="field">
+              <label for="asrKeyInput">硅基流动 API Key（无字幕时必需）</label>
+              <div class="password-wrap">
+                <input
+                  type="password"
+                  id="asrKeyInput"
+                  class="input mono-input"
+                  placeholder="sk-..."
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+                <button type="button" class="btn btn-ghost btn-sm" id="btnToggleAsrKey">显示</button>
+              </div>
+              <div class="field-subhint" id="asrKeyEnvHint">仅用于当前请求，不会写入仓库或本地文件</div>
+            </div>
+
+            <div class="field">
+              <label for="asrModelInput">ASR 模型</label>
+              <input type="text" id="asrModelInput" class="input mono-input" spellcheck="false">
+            </div>
+
+            <div class="field">
+              <label for="proxyInput">HTTP 代理（可选）</label>
+              <input
+                type="text"
+                id="proxyInput"
+                class="input mono-input"
+                placeholder="例如：http://127.0.0.1:7890"
+                spellcheck="false"
+              >
+              <div class="field-subhint" id="proxyEnvHint"></div>
+            </div>
+
+            <div class="field checkboxes-field">
+              <label class="checkbox-label">
+                <input type="checkbox" id="useCacheInput" checked>
+                <span>启用 24h 本地缓存</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="useYtdlpInput">
+                <span>使用 yt-dlp 下载音频（兜底）</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="noSslVerifyInput">
+                <span>跳过 SSL 证书验证（不推荐）</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <!-- 状态与日志 -->
+        <div class="inline-feedback hidden" id="extractFeedback" role="status" aria-live="polite"></div>
+        <div class="log-panel hidden" id="logPanel">
+          <div class="log-title">执行日志</div>
+          <pre id="logContent"></pre>
+        </div>
+      </section>
+
+      <!-- 模块 3：结果预览与下载 -->
+      <section class="card hidden" id="resultCard" aria-labelledby="resultModuleTitle">
+        <div class="card-header">
+          <div>
+            <div class="step-label">输出预览</div>
+            <h2 id="resultModuleTitle">字幕结果</h2>
+          </div>
+          <div class="header-actions" id="resultDownloadBar">
+            <button type="button" class="btn btn-secondary btn-sm" id="btnCopyResult">复制当前内容</button>
+            <a class="btn btn-primary btn-sm" id="btnDownloadSrt" href="#">下载 SRT</a>
+            <a class="btn btn-secondary btn-sm" id="btnDownloadTxt" href="#">下载 TXT</a>
+            <a class="btn btn-ghost btn-sm" id="btnDownloadJson" href="#">下载 JSON</a>
+          </div>
+        </div>
+
+        <div class="result-meta-bar" id="resultMetaBar"></div>
+
+        <!-- 多分P切换 -->
+        <div class="page-tabs hidden" id="resultPageTabs" role="tablist"></div>
+
+        <!-- 格式切换 -->
+        <div class="view-tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-view="txt" role="tab" aria-selected="true">纯文本 (TXT)</button>
+          <button type="button" class="tab-btn" data-view="srt" role="tab" aria-selected="false">带时间戳 (SRT)</button>
+          <button type="button" class="tab-btn" data-view="json" role="tab" aria-selected="false">元信息 (JSON)</button>
+          <span class="tab-stats" id="resultStats"></span>
+        </div>
+
+        <pre class="preview-box" id="resultPreview"></pre>
+      </section>
+
+      <!-- 模块 4：本地已保存字幕 -->
+      <section class="card" id="historyCard" aria-labelledby="historyModuleTitle">
+        <div class="card-header">
+          <div>
+            <div class="step-label">本地文件</div>
+            <h2 id="historyModuleTitle">已保存字幕</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnRefreshHistory">刷新列表</button>
+        </div>
+        <div class="history-empty" id="historyEmpty">选择输出文件夹后，可在此查看或刷新已保存的字幕记录。</div>
+        <div class="history-list hidden" id="historyList"></div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
