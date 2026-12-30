@@ -164,6 +164,72 @@ class TestOutputSecurityAndHistory(unittest.TestCase):
         self.assertNotIn("output_dir", detail)
         self.assertNotIn("output_dir", detail["metadata"])
 
+    def test_delete_history_item_and_cache_cleanup(self):
+        folder = self.base / "BV1xx411c7mD_p1_删除测试"
+        folder.mkdir()
+        (folder / "subtitle.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        (folder / "subtitle.txt").write_text("你好", encoding="utf-8")
+        (folder / "metadata.json").write_text(
+            json.dumps(
+                {
+                    "bvid": "BV1xx411c7mD",
+                    "cid": 123456,
+                    "title": "删除测试",
+                    "page": 1,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cache_dir = self.base / ".cache"
+        cache_dir.mkdir()
+        matching_cache = cache_dir / "BV1xx411c7mD_123456.json"
+        matching_cache.write_text(
+            json.dumps({"output_dir": str(folder.resolve())}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        # 不得删除缺少 metadata.json 的目录
+        other_dir = self.base / "plain_dir"
+        other_dir.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            web_app.delete_history_item(self.base, "plain_dir")
+        self.assertTrue(other_dir.is_dir())
+
+        # 删除正常目录并清理匹配缓存
+        deleted = web_app.delete_history_item(self.base, folder.name)
+        self.assertEqual(deleted["folder_name"], folder.name)
+        self.assertFalse(folder.exists())
+        self.assertFalse(matching_cache.exists())
+        self.assertEqual(web_app.list_history(self.base), [])
+
+        # 合集目录：删空后自动清理空合集目录，但若存在 season_manifest.json 则保留父目录
+        season_dir = self.base / "示例合集_season888"
+        ep_dir = season_dir / "01_BV1xx411c7mD_p1_第一集"
+        ep_dir.mkdir(parents=True)
+        (ep_dir / "metadata.json").write_text(
+            json.dumps({"bvid": "BV1xx411c7mD", "cid": 222, "title": "第一集", "page": 1}),
+            encoding="utf-8",
+        )
+        # 无 manifest 时应移除空合集目录
+        rel = f"{season_dir.name}/{ep_dir.name}"
+        deleted_ep = web_app.delete_history_item(self.base, rel)
+        self.assertEqual(deleted_ep["folder_name"], rel)
+        self.assertFalse(ep_dir.exists())
+        self.assertFalse(season_dir.exists())
+
+        # 有 manifest 时保留合集目录与 manifest
+        ep_dir.mkdir(parents=True)
+        (ep_dir / "metadata.json").write_text(
+            json.dumps({"bvid": "BV1xx411c7mD", "cid": 333, "title": "第一集", "page": 1}),
+            encoding="utf-8",
+        )
+        manifest = season_dir / "season_manifest.json"
+        manifest.write_text("{}", encoding="utf-8")
+        web_app.delete_history_item(self.base, rel)
+        self.assertFalse(ep_dir.exists())
+        self.assertTrue(manifest.is_file())
+
 
 class TestRunExtractionMocked(unittest.TestCase):
     def test_extract_and_cache_hit_and_missing_folder_refetch(self):
@@ -611,6 +677,54 @@ class TestHttpServer(unittest.TestCase):
             "GET", f"/api/download?folder_token={tok_q}&folder=..&file=subtitle.txt"
         )
         self.assertEqual(status, 400)
+
+    def test_delete_history_endpoint(self):
+        # 跨源拒绝
+        status, _, body = self._request(
+            "POST",
+            "/api/history/delete",
+            {"folder_token": self.folder_token, "folder": "BV1xx411c7mD_p1_Demo"},
+            extra_headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 403)
+        self.assertFalse(json.loads(body)["ok"])
+
+        # 缺少 folder_token -> 400
+        status, _, _ = self._request("POST", "/api/history/delete", {"folder": "BV1xx411c7mD_p1_Demo"})
+        self.assertEqual(status, 400)
+
+        # 路径穿越 -> 400
+        status, _, _ = self._request(
+            "POST",
+            "/api/history/delete",
+            {"folder_token": self.folder_token, "folder": "../secret"},
+        )
+        self.assertEqual(status, 400)
+
+        # 正常删除 -> 200 且历史列表为空
+        status, _, body = self._request(
+            "POST",
+            "/api/history/delete",
+            {"folder_token": self.folder_token, "folder": "BV1xx411c7mD_p1_Demo"},
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["deleted"]["folder_name"], "BV1xx411c7mD_p1_Demo")
+        self.assertFalse((self.out_dir / "BV1xx411c7mD_p1_Demo").exists())
+
+        # 再次删除 -> 404
+        status, _, _ = self._request(
+            "POST",
+            "/api/history/delete",
+            {"folder_token": self.folder_token, "folder": "BV1xx411c7mD_p1_Demo"},
+        )
+        self.assertEqual(status, 404)
+
+        tok_q = urllib.parse.quote(self.folder_token)
+        status, _, body = self._request("GET", f"/api/history?folder_token={tok_q}")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["items"], [])
 
 
 class TestLocalAsrInstallHelpers(unittest.TestCase):

@@ -868,6 +868,60 @@ def list_history(output_dir: Path) -> list[dict[str, Any]]:
     return [item for _, item in items]
 
 
+def delete_history_item(output_dir: Path, folder_name: str) -> dict[str, Any]:
+    """安全删除输出目录下单个已保存字幕文件夹及其对应缓存记录。"""
+    folder = safe_resolve_output_folder(output_dir, folder_name)
+    base_resolved = output_dir.resolve()
+    check = base_resolved
+    for part in folder_name.split("/"):
+        check = check / part
+        if check.is_symlink():
+            raise ValueError("不允许删除符号链接目录")
+
+    meta_path = folder / "metadata.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"缺少 metadata.json: {folder.name}")
+
+    folder_key = _relative_folder_key(folder, output_dir)
+    bvid = ""
+    cid = None
+    try:
+        with meta_path.open("r", encoding="utf-8") as f:
+            meta = json.load(f)
+        if isinstance(meta, dict):
+            bvid = meta.get("bvid", "")
+            cid = meta.get("cid")
+    except (OSError, json.JSONDecodeError):
+        pass
+
+    shutil.rmtree(folder)
+
+    # 若该记录位于合集目录且删除后已为空目录，顺带移除空目录（保留含清单文件的目录）
+    parent = folder.parent
+    if parent != base_resolved and SEASON_DIR_RE.match(parent.name):
+        try:
+            if not any(parent.iterdir()):
+                parent.rmdir()
+        except OSError:
+            pass
+
+    # 若 .cache 中存在指向该目录的缓存条目，一并清理
+    if isinstance(bvid, str) and be.BV_RE.match(bvid) and isinstance(cid, int) and not isinstance(cid, bool):
+        cache_path = base_resolved / ".cache" / f"{bvid}_{cid}.json"
+        with _CACHE_LOCK:
+            if cache_path.is_file():
+                try:
+                    with cache_path.open("r", encoding="utf-8") as f:
+                        cached = json.load(f)
+                    cached_dir = cached.get("output_dir") if isinstance(cached, dict) else None
+                    if isinstance(cached_dir, str) and Path(cached_dir).resolve() == folder:
+                        cache_path.unlink()
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+    return {"folder_name": folder_key}
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # 核心提取编排（复用 bili_subtitle_extractor，线程安全无 stdout 劫持）
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1939,6 +1993,27 @@ def make_handler():
                     "started": True,
                     **status_data,
                 })
+                return
+
+            if path == "/api/history/delete":
+                if not self._is_same_origin():
+                    self._send_error_json(HTTPStatus.FORBIDDEN, "拒绝跨源删除本地字幕")
+                    return
+                folder_name = body.get("folder", "")
+                try:
+                    out_dir = resolve_selected_dir(body.get("folder_token"))
+                    deleted = delete_history_item(out_dir, folder_name)
+                except ValueError as e:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(e))
+                    return
+                except FileNotFoundError as e:
+                    self._send_error_json(HTTPStatus.NOT_FOUND, str(e))
+                    return
+                except OSError as e:
+                    detail = e.strerror or "请检查文件是否正被占用或无权限"
+                    self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, f"删除失败: {detail}")
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "deleted": deleted})
                 return
 
             if path == "/api/extract":

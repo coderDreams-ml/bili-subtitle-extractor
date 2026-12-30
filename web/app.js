@@ -1366,6 +1366,13 @@
         viewBtn.addEventListener("click", () => openHistoryItem(it.folder_name));
         actions.appendChild(viewBtn);
 
+        const deleteBtn = document.createElement("button");
+        deleteBtn.type = "button";
+        deleteBtn.className = "btn btn-danger-ghost btn-sm";
+        deleteBtn.textContent = "删除";
+        deleteBtn.addEventListener("click", () => deleteHistoryItem(it, deleteBtn));
+        actions.appendChild(deleteBtn);
+
         row.appendChild(main);
         row.appendChild(actions);
         els.historyList.appendChild(row);
@@ -1389,6 +1396,48 @@
     } catch (err) {
       handleTokenInvalidError(err.message);
       showToast(`打开记录失败: ${err.message}`);
+    }
+  }
+
+  async function deleteHistoryItem(item, btn) {
+    if (!state.folderToken) {
+      showToast("请先选择输出文件夹");
+      return;
+    }
+    const label = item.title || item.folder_name;
+    const pageTag = item.page ? ` (P${item.page})` : "";
+    const confirmed = window.confirm(
+      `确定删除本地已保存字幕「${label}」${pageTag} 吗？\n\n文件夹：${item.folder_name}\n此操作会永久删除该字幕目录及其中的字幕文件，无法恢复。`
+    );
+    if (!confirmed) return;
+
+    btn.disabled = true;
+    btn.textContent = "删除中…";
+    try {
+      await apiJson("/api/history/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          folder: item.folder_name,
+          folder_token: state.folderToken,
+        }),
+      });
+      const prevLen = state.results.length;
+      const nextResults = state.results.filter((r) => r.folder_name !== item.folder_name);
+      if (nextResults.length !== prevLen) {
+        state.results = nextResults;
+        if (state.activeResultIdx >= state.results.length) {
+          state.activeResultIdx = Math.max(0, state.results.length - 1);
+        }
+        renderResultCard();
+      }
+      showToast(`已删除「${label}」`);
+      await loadHistory(false);
+    } catch (err) {
+      handleTokenInvalidError(err.message);
+      btn.disabled = false;
+      btn.textContent = "删除";
+      showToast(`删除失败: ${err.message}`);
     }
   }
 
