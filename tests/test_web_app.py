@@ -189,9 +189,83 @@ class TestRunExtractionMocked(unittest.TestCase):
             with (
                 mock.patch("web_app.be.fetch_video_info", return_value=fake_info),
                 mock.patch("web_app.be.fetch_subtitle_list", return_value=[]),
+                mock.patch("web_app.be.check_faster_whisper", return_value=False),
             ):
                 with self.assertRaises(ValueError):
                     web_app.run_extraction("BV1xx411c7mD", output_dir=Path(tmp), page=1, asr_key="")
+
+    def test_no_subtitle_uses_faster_whisper_with_exact_timestamps(self):
+        fake_info = {
+            "bvid": "BV1xx411c7mD",
+            "aid": 1,
+            "title": "本地ASR视频",
+            "author": "UP",
+            "duration": 10,
+            "pages": [{"page": 1, "cid": 111, "part": "P1", "duration": 10}],
+        }
+
+        def fake_download(_url, output_path, ssl_verify=True, proxy=None):
+            Path(output_path).write_bytes(b"fake-m4a")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            with (
+                mock.patch("web_app.be.fetch_video_info", return_value=fake_info),
+                mock.patch("web_app.be.fetch_subtitle_list", return_value=[]),
+                mock.patch("web_app.be.check_faster_whisper", return_value=True),
+                mock.patch("web_app.be.fetch_audio_url", return_value={"url": "https://example.com/a.m4a"}),
+                mock.patch("web_app.be.download_audio_direct", side_effect=fake_download),
+                mock.patch(
+                    "web_app.be.transcribe_faster_whisper",
+                    return_value=("测试本地转写", [{"start": 1.0, "end": 3.25, "text": "测试本地转写"}], {"language": "zh"}),
+                ) as fw_mock,
+            ):
+                res = web_app.run_extraction(
+                    "BV1xx411c7mD",
+                    output_dir=out_dir,
+                    page=1,
+                    asr_provider="auto",
+                    asr_model="medium",
+                )
+
+            self.assertEqual(fw_mock.call_count, 1)
+            self.assertEqual(fw_mock.call_args.kwargs["model_name"], "medium")
+            item = res["results"][0]
+            self.assertEqual(item["metadata"]["source"], "asr_faster_whisper")
+            self.assertEqual(item["metadata"]["timestamp_mode"], "exact")
+            self.assertEqual(item["metadata"]["asr_model"], "medium")
+            self.assertIsInstance(res["elapsed_seconds"], float)
+            self.assertIsInstance(item["metadata"]["elapsed_seconds"], float)
+            self.assertIn("download_seconds", item["metadata"]["timing"])
+            self.assertIn("asr_seconds", item["metadata"]["timing"])
+            self.assertIn("00:00:01,000 --> 00:00:03,250", item["srt"])
+            self.assertFalse((out_dir / ".temp" / "BV1xx411c7mD_p1.m4a").exists())
+
+    def test_explicit_faster_whisper_missing_raises_before_download(self):
+        fake_info = {
+            "bvid": "BV1xx411c7mD",
+            "aid": 1,
+            "title": "无字幕视频",
+            "author": "UP",
+            "duration": 10,
+            "pages": [{"page": 1, "cid": 111, "part": "P1", "duration": 10}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch("web_app.be.fetch_video_info", return_value=fake_info),
+                mock.patch("web_app.be.fetch_subtitle_list", return_value=[]),
+                mock.patch("web_app.be.check_faster_whisper", return_value=False),
+                mock.patch("web_app.be.fetch_audio_url") as audio_mock,
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    web_app.run_extraction(
+                        "BV1xx411c7mD",
+                        output_dir=Path(tmp),
+                        page=1,
+                        asr_provider="faster-whisper",
+                    )
+                self.assertIn("pip install faster-whisper", str(ctx.exception))
+                audio_mock.assert_not_called()
 
 
 class TestHttpServer(unittest.TestCase):
@@ -220,9 +294,17 @@ class TestHttpServer(unittest.TestCase):
         self.thread.join(timeout=5)
         self.tmp.cleanup()
 
-    def _request(self, method: str, path: str, payload: dict | None = None):
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        extra_headers: dict | None = None,
+    ):
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"Content-Type": "application/json"} if data is not None else {}
+        if extra_headers:
+            headers.update(extra_headers)
         req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=5) as resp:
@@ -248,8 +330,112 @@ class TestHttpServer(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertIn("version", data)
         self.assertIn("ytdlp_available", data)
+        self.assertIn("faster_whisper_available", data)
+        self.assertIn("local_asr_install_state", data)
+        self.assertIn("default_local_asr_model", data)
+        self.assertIsInstance(data.get("local_asr_models"), list)
+        model_values = [item["value"] for item in data["local_asr_models"]]
+        self.assertIn("small", model_values)
+        self.assertIn("large-v3-turbo", model_values)
+        self.assertIsInstance(data.get("local_asr_languages"), list)
+        lang_values = [item["value"] for item in data["local_asr_languages"]]
+        self.assertIn("zh-hans", lang_values)
+        self.assertIn("zh-hant", lang_values)
         self.assertNotIn("default_output_dir", data)
         self.assertNotIn("SILICONFLOW_API_KEY", data)
+        self.assertNotIn("BILI_ASR_MODEL_DIR", data)
+
+    def test_local_asr_status_and_install_endpoints(self):
+        with mock.patch("web_app.be.check_faster_whisper", return_value=False) as check_mock:
+            status, _, body = self._request("GET", "/api/local-asr/status?refresh=1")
+            self.assertEqual(status, 200)
+            data = json.loads(body)
+            self.assertTrue(data["ok"])
+            self.assertFalse(data["installed"])
+            check_mock.assert_called_with(force_refresh=True)
+
+        # 跨源请求必须被拒绝
+        status, _, body = self._request(
+            "POST",
+            "/api/local-asr/install",
+            {},
+            extra_headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 403)
+        self.assertFalse(json.loads(body)["ok"])
+
+        # 非法代理必须被拒绝
+        status, _, body = self._request(
+            "POST",
+            "/api/local-asr/install",
+            {"proxy": "--index-url=https://evil.example"},
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse(json.loads(body)["ok"])
+
+        # 已安装 -> 200
+        with mock.patch(
+            "web_app.start_local_asr_install",
+            return_value=("already_installed", {"installed": True, "state": "installed", "message": "ok", "error": "", "logs": []}),
+        ):
+            status, _, body = self._request("POST", "/api/local-asr/install", {})
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["already_installed"])
+
+        # 安装中 -> 409
+        with mock.patch(
+            "web_app.start_local_asr_install",
+            return_value=("busy", {"installed": False, "state": "installing", "message": "busy", "error": "", "logs": []}),
+        ):
+            status, _, body = self._request("POST", "/api/local-asr/install", {})
+            self.assertEqual(status, 409)
+            self.assertFalse(json.loads(body)["ok"])
+
+        # 启动安装 -> 202
+        with mock.patch(
+            "web_app.start_local_asr_install",
+            return_value=("started", {"installed": False, "state": "installing", "message": "go", "error": "", "logs": []}),
+        ):
+            status, _, body = self._request("POST", "/api/local-asr/install", {})
+            self.assertEqual(status, 202)
+            self.assertTrue(json.loads(body)["started"])
+
+        # 卸载：跨源 -> 403
+        status, _, body = self._request(
+            "POST",
+            "/api/local-asr/uninstall",
+            {},
+            extra_headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 403)
+        self.assertFalse(json.loads(body)["ok"])
+
+        # 卸载：未安装 -> 200
+        with mock.patch(
+            "web_app.start_local_asr_uninstall",
+            return_value=("already_uninstalled", {"installed": False, "state": "idle", "message": "ok", "error": "", "logs": []}),
+        ):
+            status, _, body = self._request("POST", "/api/local-asr/uninstall", {})
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["already_uninstalled"])
+
+        # 卸载：忙碌 -> 409
+        with mock.patch(
+            "web_app.start_local_asr_uninstall",
+            return_value=("busy", {"installed": True, "state": "uninstalling", "message": "busy", "error": "", "logs": []}),
+        ):
+            status, _, body = self._request("POST", "/api/local-asr/uninstall", {})
+            self.assertEqual(status, 409)
+            self.assertFalse(json.loads(body)["ok"])
+
+        # 卸载：启动 -> 202
+        with mock.patch(
+            "web_app.start_local_asr_uninstall",
+            return_value=("started", {"installed": True, "state": "uninstalling", "message": "go", "error": "", "logs": []}),
+        ):
+            status, _, body = self._request("POST", "/api/local-asr/uninstall", {})
+            self.assertEqual(status, 202)
+            self.assertTrue(json.loads(body)["started"])
 
     def test_extract_bvid_endpoint(self):
         status, _, body = self._request("POST", "/api/extract-bvid", {"input": SAMPLE_FULL_URL})
@@ -304,6 +490,58 @@ class TestHttpServer(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertFalse(json.loads(body)["ok"])
 
+    def test_extract_endpoint_routes_local_model_safely(self):
+        # faster-whisper 模式优先使用 asr_local_model
+        with mock.patch("web_app.run_extraction", return_value={"results": [], "logs": []}) as run_mock:
+            status, _, _ = self._request(
+                "POST",
+                "/api/extract",
+                {
+                    "input": "BV1xx411c7mD",
+                    "folder_token": self.folder_token,
+                    "asr_provider": "faster-whisper",
+                    "asr_model": "",
+                    "asr_local_model": "large-v3-turbo",
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(run_mock.call_args.kwargs["asr_model"], "large-v3-turbo")
+
+        # auto 模式且有硅基流动 Key 时，不得把 asr_local_model 误传给硅基流动
+        with mock.patch("web_app.run_extraction", return_value={"results": [], "logs": []}) as run_mock:
+            status, _, _ = self._request(
+                "POST",
+                "/api/extract",
+                {
+                    "input": "BV1xx411c7mD",
+                    "folder_token": self.folder_token,
+                    "asr_provider": "auto",
+                    "asr_key": "sk-demo",
+                    "asr_model": "",
+                    "asr_local_model": "large-v3-turbo",
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(run_mock.call_args.kwargs["asr_model"], "")
+
+        # auto 模式且无 Key 时，使用 asr_local_model
+        with mock.patch.dict(os.environ, {"SILICONFLOW_API_KEY": ""}, clear=False):
+            with mock.patch("web_app.run_extraction", return_value={"results": [], "logs": []}) as run_mock:
+                status, _, _ = self._request(
+                    "POST",
+                    "/api/extract",
+                    {
+                        "input": "BV1xx411c7mD",
+                        "folder_token": self.folder_token,
+                        "asr_provider": "auto",
+                        "asr_key": "",
+                        "asr_model": "",
+                        "asr_local_model": "medium",
+                    },
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(run_mock.call_args.kwargs["asr_model"], "medium")
+
     def test_history_and_download_require_folder_token(self):
         status, _, _ = self._request("GET", "/api/history")
         self.assertEqual(status, 400)
@@ -339,6 +577,201 @@ class TestHttpServer(unittest.TestCase):
             "GET", f"/api/download?folder_token={tok_q}&folder=..&file=subtitle.txt"
         )
         self.assertEqual(status, 400)
+
+
+class TestLocalAsrInstallHelpers(unittest.TestCase):
+    def setUp(self):
+        self.orig_status = dict(web_app._LOCAL_ASR_STATUS)
+        self.orig_logs = list(web_app._LOCAL_ASR_LOGS)
+        web_app._LOCAL_ASR_STATUS.update({
+            "state": "idle",
+            "message": "",
+            "error": "",
+            "started_at": None,
+            "finished_at": None,
+        })
+        web_app._LOCAL_ASR_LOGS.clear()
+
+    def tearDown(self):
+        web_app._LOCAL_ASR_STATUS.clear()
+        web_app._LOCAL_ASR_STATUS.update(self.orig_status)
+        web_app._LOCAL_ASR_LOGS.clear()
+        web_app._LOCAL_ASR_LOGS.extend(self.orig_logs)
+
+    def test_sanitize_and_validate_proxy(self):
+        sample = f"Installing into {sys.prefix}\\Lib\\site-packages"
+        sanitized = web_app._sanitize_install_line(sample)
+        self.assertNotIn(sys.prefix, sanitized)
+        self.assertIn("<env>", sanitized)
+
+        self.assertEqual(web_app._validate_pip_proxy("http://127.0.0.1:7890"), "http://127.0.0.1:7890")
+        self.assertIsNone(web_app._validate_pip_proxy("   "))
+        for bad in ("--extra-index-url", "ftp://127.0.0.1:21", "http://127.0.0.1:7890 --upgrade"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    web_app._validate_pip_proxy(bad)
+
+        cmd = web_app._build_local_asr_install_cmd("http://127.0.0.1:7890")
+        self.assertEqual(cmd[0], sys.executable)
+        self.assertIn("faster-whisper", cmd)
+        self.assertIn("--proxy", cmd)
+
+    def test_install_worker_success_updates_status_and_sanitizes_logs(self):
+        class FakeProc:
+            def __init__(self, lines, returncode):
+                self.stdout = iter(lines)
+                self._returncode = returncode
+
+            def wait(self, timeout=None):
+                return self._returncode
+
+            def poll(self):
+                return self._returncode
+
+        fake_proc = FakeProc([f"Successfully installed in {sys.prefix}\n"], 0)
+        with (
+            mock.patch("web_app.subprocess.Popen", return_value=fake_proc),
+            mock.patch("web_app.be.check_faster_whisper", return_value=True),
+        ):
+            web_app._run_local_asr_install_worker([sys.executable, "-m", "pip", "install", "faster-whisper"])
+            status = web_app.get_local_asr_status(refresh=False)
+
+        self.assertEqual(status["state"], "installed")
+        self.assertTrue(status["installed"])
+        joined = "\n".join(status["logs"])
+        self.assertNotIn(sys.prefix, joined)
+        self.assertIn("<env>", joined)
+
+    def test_install_worker_reports_missing_pip(self):
+        class FakeProc:
+            stdout = iter(["No module named pip\n"])
+
+            def wait(self, timeout=None):
+                return 1
+
+            def poll(self):
+                return 1
+
+        with mock.patch("web_app.subprocess.Popen", return_value=FakeProc()):
+            web_app._run_local_asr_install_worker([sys.executable, "-m", "pip", "install", "faster-whisper"])
+
+        status = web_app.get_local_asr_status(refresh=False)
+        self.assertEqual(status["state"], "error")
+        self.assertIn("ensurepip", status["error"])
+
+    def test_plan_local_asr_install_fallbacks(self):
+        installer, cmd, extra_env = web_app._plan_local_asr_install(
+            "http://127.0.0.1:7890",
+            has_pip=True,
+            uv_bin="/usr/bin/uv",
+            has_ensurepip=True,
+        )
+        self.assertEqual(installer, "pip")
+        self.assertEqual(cmd[0], sys.executable)
+        self.assertEqual(extra_env, {})
+
+        installer, cmd, extra_env = web_app._plan_local_asr_install(
+            "http://127.0.0.1:7890",
+            has_pip=False,
+            uv_bin="D:/tools/uv/uv.exe",
+            has_ensurepip=True,
+        )
+        self.assertEqual(installer, "uv")
+        self.assertEqual(cmd[:5], ["D:/tools/uv/uv.exe", "pip", "install", "--python", sys.executable])
+        self.assertEqual(cmd[-1], "faster-whisper")
+        self.assertEqual(extra_env["HTTP_PROXY"], "http://127.0.0.1:7890")
+        self.assertEqual(extra_env["HTTPS_PROXY"], "http://127.0.0.1:7890")
+
+        installer, cmd, extra_env = web_app._plan_local_asr_install(
+            None,
+            has_pip=False,
+            uv_bin="",
+            has_ensurepip=True,
+        )
+        self.assertEqual(installer, "ensurepip+pip")
+        self.assertEqual(cmd[0], sys.executable)
+        self.assertEqual(extra_env, {})
+
+        with self.assertRaises(RuntimeError):
+            web_app._plan_local_asr_install(
+                None,
+                has_pip=False,
+                uv_bin="",
+                has_ensurepip=False,
+            )
+
+    def test_install_worker_bootstraps_ensurepip_before_pip(self):
+        calls = []
+
+        class FakeProc:
+            def __init__(self, lines, returncode=0):
+                self.stdout = iter(lines)
+                self._returncode = returncode
+
+            def wait(self, timeout=None):
+                return self._returncode
+
+            def poll(self):
+                return self._returncode
+
+        def fake_popen(cmd, **kwargs):
+            calls.append(cmd)
+            if "ensurepip" in cmd:
+                return FakeProc(["Installing pip\n"], 0)
+            return FakeProc(["Successfully installed faster-whisper\n"], 0)
+
+        with (
+            mock.patch("web_app.subprocess.Popen", side_effect=fake_popen),
+            mock.patch("web_app.be.check_faster_whisper", return_value=True),
+        ):
+            web_app._run_local_asr_install_worker(
+                [sys.executable, "-m", "pip", "install", "faster-whisper"],
+                installer="ensurepip+pip",
+            )
+            status = web_app.get_local_asr_status(refresh=False)
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("ensurepip", calls[0])
+        self.assertIn("faster-whisper", calls[1])
+        self.assertEqual(status["state"], "installed")
+        self.assertTrue(status["installed"])
+
+    def test_plan_and_worker_uninstall_local_asr(self):
+        uninstaller, cmd = web_app._plan_local_asr_uninstall(has_pip=True, uv_bin="D:/tools/uv/uv.exe")
+        self.assertEqual(uninstaller, "pip")
+        self.assertEqual(cmd[:5], [sys.executable, "-m", "pip", "uninstall", "-y"])
+        self.assertEqual(cmd[-1], "faster-whisper")
+
+        uninstaller, cmd = web_app._plan_local_asr_uninstall(has_pip=False, uv_bin="D:/tools/uv/uv.exe")
+        self.assertEqual(uninstaller, "uv")
+        self.assertEqual(cmd, ["D:/tools/uv/uv.exe", "pip", "uninstall", "--python", sys.executable, "faster-whisper"])
+
+        with self.assertRaises(RuntimeError):
+            web_app._plan_local_asr_uninstall(has_pip=False, uv_bin="")
+
+        class FakeProc:
+            stdout = iter([f"Uninstalled faster-whisper from {sys.prefix}\n"])
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+        with (
+            mock.patch("web_app.subprocess.Popen", return_value=FakeProc()),
+            mock.patch("web_app.be.clear_whisper_models", return_value=1) as clear_mock,
+            mock.patch("web_app.be.check_faster_whisper", return_value=False),
+        ):
+            web_app._run_local_asr_uninstall_worker(cmd, uninstaller="uv")
+            status = web_app.get_local_asr_status(refresh=False)
+
+        clear_mock.assert_called_once()
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(status["installed"])
+        joined = "\n".join(status["logs"])
+        self.assertNotIn(sys.prefix, joined)
+        self.assertIn("已释放 1 个已加载模型实例", joined)
 
 
 if __name__ == "__main__":

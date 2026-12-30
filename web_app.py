@@ -10,13 +10,17 @@ B站字幕提取器 — 本地 Web 前端服务（纯标准库，零额外依赖
 from __future__ import annotations
 
 import argparse
+import collections
+import importlib
 import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import webbrowser
 from http import HTTPStatus
@@ -52,6 +56,19 @@ _SELECTED_DIRS_LOCK = threading.Lock()
 _SELECTED_DIRS: dict[str, Path] = {}
 _MAX_SELECTED_DIRS = 64
 _PICKER_LOCK = threading.Lock()
+
+# 本地 ASR（faster-whisper）一键安装状态管理（仅允许固定包名，禁止注入）
+_LOCAL_ASR_PACKAGE = "faster-whisper"
+_LOCAL_ASR_INSTALL_TIMEOUT = 900
+_LOCAL_ASR_LOCK = threading.Lock()
+_LOCAL_ASR_LOGS: collections.deque[str] = collections.deque(maxlen=40)
+_LOCAL_ASR_STATUS: dict[str, Any] = {
+    "state": "idle",  # idle | installing | uninstalling | installed | error
+    "message": "",
+    "error": "",
+    "started_at": None,
+    "finished_at": None,
+}
 
 _TK_PICK_SCRIPT = (
     "import sys, tkinter as tk; "
@@ -225,6 +242,488 @@ def pick_output_folder(timeout: int = 300) -> Path | None:
     return Path(selected).resolve()
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# 本地 ASR（faster-whisper）状态检测与一键安装
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _sanitize_install_line(line: str) -> str:
+    """脱敏 pip 输出中的本机路径前缀并截断超长行。"""
+    text = line.strip()
+    if not text:
+        return ""
+    replacements = [
+        (sys.prefix, "<env>"),
+        (sys.base_prefix, "<env>"),
+        (str(Path.home()), "<home>"),
+    ]
+    replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+    for prefix, label in replacements:
+        if prefix and len(prefix) > 3:
+            text = text.replace(prefix, label)
+            text = text.replace(prefix.replace("\\", "/"), label)
+    return text[:240]
+
+
+def _validate_pip_proxy(proxy: str | None) -> str | None:
+    """校验传入 pip --proxy 的代理地址，避免异常参数注入。"""
+    if not proxy:
+        return None
+    cleaned = proxy.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("-") or any(ch.isspace() for ch in cleaned):
+        raise ValueError("代理地址格式无效")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("一键安装仅支持 http:// 或 https:// 代理地址")
+    return cleaned
+
+
+def _build_local_asr_install_cmd(proxy: str | None = None) -> list[str]:
+    """构造固定包名的 pip 安装命令（始终安装到当前运行环境）。"""
+    cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        _LOCAL_ASR_PACKAGE,
+    ]
+    validated_proxy = _validate_pip_proxy(proxy)
+    if validated_proxy:
+        cmd.extend(["--proxy", validated_proxy])
+    return cmd
+
+
+def _plan_local_asr_install(
+    proxy: str | None = None,
+    has_pip: bool | None = None,
+    uv_bin: str | None = None,
+    has_ensurepip: bool | None = None,
+) -> tuple[str, list[str], dict[str, str]]:
+    """
+    自动选择可用的安装方式（兼容 uv 创建的无 pip 虚拟环境）。
+
+    返回 (installer, cmd, extra_env)，其中 installer 为 "pip" | "uv" | "ensurepip+pip"。
+    """
+    validated_proxy = _validate_pip_proxy(proxy)
+    if has_pip is None:
+        has_pip = importlib.util.find_spec("pip") is not None
+    if has_pip:
+        return "pip", _build_local_asr_install_cmd(validated_proxy), {}
+
+    if uv_bin is None:
+        uv_bin = shutil.which("uv")
+    if uv_bin:
+        extra_env: dict[str, str] = {}
+        if validated_proxy:
+            extra_env["HTTP_PROXY"] = validated_proxy
+            extra_env["HTTPS_PROXY"] = validated_proxy
+        return (
+            "uv",
+            [uv_bin, "pip", "install", "--python", sys.executable, _LOCAL_ASR_PACKAGE],
+            extra_env,
+        )
+
+    if has_ensurepip is None:
+        has_ensurepip = importlib.util.find_spec("ensurepip") is not None
+    if has_ensurepip:
+        return "ensurepip+pip", _build_local_asr_install_cmd(validated_proxy), {}
+
+    raise RuntimeError(
+        "当前 Python 环境未安装 pip，且未检测到 uv 或 ensurepip。"
+        "请手动安装 faster-whisper 后点击「重新检测」。"
+    )
+
+
+def _local_asr_env_label() -> str:
+    """返回脱敏后的安装环境说明，避免暴露完整本机路径。"""
+    if sys.prefix != sys.base_prefix:
+        env_name = Path(sys.prefix).name or ".venv"
+        return f"当前虚拟环境（{env_name}/Lib/site-packages 或 site-packages）"
+    return "当前 Python 环境（site-packages）"
+
+
+def _local_asr_model_cache_hint() -> str:
+    """返回模型缓存位置说明，不暴露完整本机路径。"""
+    if os.environ.get("BILI_ASR_MODEL_DIR", "").strip():
+        return "自定义目录（环境变量 BILI_ASR_MODEL_DIR）"
+    if os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip():
+        return "自定义目录（环境变量 HUGGINGFACE_HUB_CACHE）"
+    if os.environ.get("HF_HOME", "").strip():
+        return "Hugging Face 缓存（环境变量 HF_HOME）"
+    return "Hugging Face 默认缓存（~/.cache/huggingface/hub）"
+
+
+def _plan_local_asr_uninstall(
+    has_pip: bool | None = None,
+    uv_bin: str | None = None,
+) -> tuple[str, list[str]]:
+    """
+    选择可用的卸载方式（兼容 uv 创建的无 pip 虚拟环境）。
+
+    返回 (uninstaller, cmd)，其中 uninstaller 为 "pip" | "uv"。
+    """
+    if has_pip is None:
+        has_pip = importlib.util.find_spec("pip") is not None
+    if has_pip:
+        return (
+            "pip",
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "uninstall",
+                "-y",
+                "--disable-pip-version-check",
+                _LOCAL_ASR_PACKAGE,
+            ],
+        )
+
+    if uv_bin is None:
+        uv_bin = shutil.which("uv")
+    if uv_bin:
+        return (
+            "uv",
+            [uv_bin, "pip", "uninstall", "--python", sys.executable, _LOCAL_ASR_PACKAGE],
+        )
+
+    raise RuntimeError(
+        "当前 Python 环境未安装 pip，且未检测到 uv，请手动卸载 faster-whisper。"
+    )
+
+
+def get_local_asr_status(refresh: bool = False) -> dict[str, Any]:
+    """返回本地 ASR 安装状态快照；refresh=True 时重新扫描当前环境。"""
+    with _LOCAL_ASR_LOCK:
+        is_busy = _LOCAL_ASR_STATUS["state"] in ("installing", "uninstalling")
+        if refresh and not is_busy:
+            installed = be.check_faster_whisper(force_refresh=True)
+            if installed:
+                _LOCAL_ASR_STATUS["state"] = "installed"
+                _LOCAL_ASR_STATUS["message"] = "本地 ASR（faster-whisper）已就绪，可直接用于无字幕视频"
+                _LOCAL_ASR_STATUS["error"] = ""
+            elif _LOCAL_ASR_STATUS["state"] == "installed":
+                _LOCAL_ASR_STATUS["state"] = "idle"
+                _LOCAL_ASR_STATUS["message"] = "当前环境未检测到 faster-whisper"
+        elif not is_busy:
+            installed = be.check_faster_whisper(force_refresh=False)
+            if installed and _LOCAL_ASR_STATUS["state"] == "idle":
+                _LOCAL_ASR_STATUS["state"] = "installed"
+                _LOCAL_ASR_STATUS["message"] = "本地 ASR（faster-whisper）已就绪，可直接用于无字幕视频"
+        else:
+            installed = _LOCAL_ASR_STATUS["state"] == "uninstalling"
+
+        return {
+            "installed": installed,
+            "state": _LOCAL_ASR_STATUS["state"],
+            "message": _LOCAL_ASR_STATUS["message"],
+            "error": _LOCAL_ASR_STATUS["error"],
+            "started_at": _LOCAL_ASR_STATUS["started_at"],
+            "finished_at": _LOCAL_ASR_STATUS["finished_at"],
+            "env_label": _local_asr_env_label(),
+            "model_cache_hint": _local_asr_model_cache_hint(),
+            "logs": list(_LOCAL_ASR_LOGS),
+        }
+
+
+def _stream_install_process(
+    cmd: list[str],
+    env: dict[str, str],
+    deadline: float,
+) -> tuple[int, str]:
+    """执行安装子进程并实时写入脱敏日志，返回 (退出码, 最后一条有效输出)。"""
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        creationflags=creationflags,
+    )
+    last_line = ""
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = _sanitize_install_line(raw_line)
+            if line:
+                last_line = line
+                with _LOCAL_ASR_LOCK:
+                    _LOCAL_ASR_LOGS.append(line)
+            if time.monotonic() > deadline:
+                proc.kill()
+                raise TimeoutError("安装超时（超过 15 分钟），请检查网络或代理后重试")
+        returncode = proc.wait(timeout=30)
+        return returncode, last_line
+    except Exception:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        raise
+
+
+def _run_local_asr_install_worker(
+    cmd: list[str],
+    installer: str = "pip",
+    extra_env: dict[str, str] | None = None,
+) -> None:
+    """后台线程安装 faster-whisper（支持 pip / uv / ensurepip+pip），实时收集脱敏日志。"""
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PIP_NO_INPUT"] = "1"
+    env["NO_COLOR"] = "1"
+    if extra_env:
+        env.update(extra_env)
+
+    deadline = time.monotonic() + _LOCAL_ASR_INSTALL_TIMEOUT
+    try:
+        if installer == "ensurepip+pip":
+            ep_cmd = [sys.executable, "-m", "ensurepip", "--upgrade"]
+            ep_code, ep_last = _stream_install_process(ep_cmd, env, deadline)
+            if ep_code != 0:
+                err_detail = ep_last or f"ensurepip 退出码 {ep_code}"
+                with _LOCAL_ASR_LOCK:
+                    _LOCAL_ASR_STATUS["state"] = "error"
+                    _LOCAL_ASR_STATUS["message"] = "初始化 pip 失败"
+                    _LOCAL_ASR_STATUS["error"] = err_detail
+                    _LOCAL_ASR_STATUS["finished_at"] = time.time()
+                return
+            with _LOCAL_ASR_LOCK:
+                _LOCAL_ASR_LOGS.append("pip 初始化完成，开始安装 faster-whisper…")
+
+        returncode, last_line = _stream_install_process(cmd, env, deadline)
+    except Exception as e:
+        err_msg = _sanitize_install_line(str(e)) or "无法启动安装进程"
+        with _LOCAL_ASR_LOCK:
+            _LOCAL_ASR_STATUS["state"] = "error"
+            _LOCAL_ASR_STATUS["message"] = "本地 ASR 安装失败"
+            _LOCAL_ASR_STATUS["error"] = err_msg
+            _LOCAL_ASR_STATUS["finished_at"] = time.time()
+            _LOCAL_ASR_LOGS.append(f"[错误] {err_msg}")
+        return
+
+    if returncode != 0:
+        err_detail = last_line or f"{installer} 退出码 {returncode}"
+        if "No module named pip" in err_detail:
+            err_detail = "当前 Python 环境未安装 pip，请先执行 python -m ensurepip --upgrade"
+        with _LOCAL_ASR_LOCK:
+            _LOCAL_ASR_STATUS["state"] = "error"
+            _LOCAL_ASR_STATUS["message"] = "本地 ASR 安装失败"
+            _LOCAL_ASR_STATUS["error"] = err_detail
+            _LOCAL_ASR_STATUS["finished_at"] = time.time()
+        return
+
+    importlib.invalidate_caches()
+    installed = be.check_faster_whisper(force_refresh=True)
+    with _LOCAL_ASR_LOCK:
+        _LOCAL_ASR_STATUS["finished_at"] = time.time()
+        if installed:
+            _LOCAL_ASR_STATUS["state"] = "installed"
+            _LOCAL_ASR_STATUS["message"] = "faster-whisper 安装成功，现已可直接使用本地 ASR（无需重启服务）"
+            _LOCAL_ASR_STATUS["error"] = ""
+            _LOCAL_ASR_LOGS.append("✓ 安装完成，本地 ASR 已就绪")
+        else:
+            _LOCAL_ASR_STATUS["state"] = "error"
+            _LOCAL_ASR_STATUS["message"] = "安装后仍未检测到 faster-whisper"
+            _LOCAL_ASR_STATUS["error"] = "安装命令执行成功，但当前进程尚未检测到 faster-whisper，请重启服务或检查环境"
+            _LOCAL_ASR_LOGS.append("[提示] 请重启 Web 服务后重试检测")
+
+
+def _run_local_asr_uninstall_worker(
+    cmd: list[str],
+    uninstaller: str = "pip",
+) -> None:
+    """后台线程卸载 faster-whisper（先释放模型缓存），并实时收集脱敏日志。"""
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PIP_NO_INPUT"] = "1"
+    env["NO_COLOR"] = "1"
+
+    released = be.clear_whisper_models()
+    if released:
+        with _LOCAL_ASR_LOCK:
+            _LOCAL_ASR_LOGS.append(f"已释放 {released} 个已加载模型实例")
+
+    deadline = time.monotonic() + 300
+    try:
+        returncode, last_line = _stream_install_process(cmd, env, deadline)
+    except Exception as e:
+        err_msg = _sanitize_install_line(str(e)) or "无法启动卸载进程"
+        with _LOCAL_ASR_LOCK:
+            _LOCAL_ASR_STATUS["state"] = "error"
+            _LOCAL_ASR_STATUS["message"] = "本地 ASR 卸载失败"
+            _LOCAL_ASR_STATUS["error"] = err_msg
+            _LOCAL_ASR_STATUS["finished_at"] = time.time()
+            _LOCAL_ASR_LOGS.append(f"[错误] {err_msg}")
+        return
+
+    if returncode != 0:
+        err_detail = last_line or f"{uninstaller} 退出码 {returncode}"
+        with _LOCAL_ASR_LOCK:
+            _LOCAL_ASR_STATUS["state"] = "error"
+            _LOCAL_ASR_STATUS["message"] = "本地 ASR 卸载失败"
+            _LOCAL_ASR_STATUS["error"] = err_detail
+            _LOCAL_ASR_STATUS["finished_at"] = time.time()
+        return
+
+    for mod_name in list(sys.modules):
+        if mod_name == "faster_whisper" or mod_name.startswith("faster_whisper."):
+            sys.modules.pop(mod_name, None)
+
+    importlib.invalidate_caches()
+    still_installed = be.check_faster_whisper(force_refresh=True)
+    with _LOCAL_ASR_LOCK:
+        _LOCAL_ASR_STATUS["finished_at"] = time.time()
+        if not still_installed:
+            _LOCAL_ASR_STATUS["state"] = "idle"
+            _LOCAL_ASR_STATUS["message"] = "已从当前环境卸载 faster-whisper（已下载模型缓存未删除）"
+            _LOCAL_ASR_STATUS["error"] = ""
+            _LOCAL_ASR_LOGS.append("✓ 卸载完成，如需彻底释放磁盘空间可另行清理模型缓存目录")
+        else:
+            _LOCAL_ASR_STATUS["state"] = "error"
+            _LOCAL_ASR_STATUS["message"] = "卸载后仍检测到 faster-whisper"
+            _LOCAL_ASR_STATUS["error"] = "卸载命令已执行，但当前进程仍检测到 faster-whisper（可能存在文件占用），请重启服务后重试"
+            _LOCAL_ASR_LOGS.append("[提示] 请重启 Web 服务后再试")
+
+
+def start_local_asr_install(proxy: str | None = None) -> tuple[str, dict[str, Any]]:
+    """
+    启动后台安装 faster-whisper。
+
+    返回值: (outcome, status_dict)，outcome 为 "started" | "already_installed" | "busy"。
+    """
+    installer, cmd, extra_env = _plan_local_asr_install(proxy)
+    with _LOCAL_ASR_LOCK:
+        if _LOCAL_ASR_STATUS["state"] in ("installing", "uninstalling"):
+            return "busy", {
+                "installed": _LOCAL_ASR_STATUS["state"] == "uninstalling",
+                "state": _LOCAL_ASR_STATUS["state"],
+                "message": _LOCAL_ASR_STATUS["message"],
+                "error": _LOCAL_ASR_STATUS["error"],
+                "started_at": _LOCAL_ASR_STATUS["started_at"],
+                "finished_at": _LOCAL_ASR_STATUS["finished_at"],
+                "env_label": _local_asr_env_label(),
+                "model_cache_hint": _local_asr_model_cache_hint(),
+                "logs": list(_LOCAL_ASR_LOGS),
+            }
+        if be.check_faster_whisper(force_refresh=True):
+            _LOCAL_ASR_STATUS["state"] = "installed"
+            _LOCAL_ASR_STATUS["message"] = "本地 ASR（faster-whisper）已安装，无需重复安装"
+            _LOCAL_ASR_STATUS["error"] = ""
+            return "already_installed", {
+                "installed": True,
+                "state": _LOCAL_ASR_STATUS["state"],
+                "message": _LOCAL_ASR_STATUS["message"],
+                "error": "",
+                "started_at": _LOCAL_ASR_STATUS["started_at"],
+                "finished_at": _LOCAL_ASR_STATUS["finished_at"],
+                "env_label": _local_asr_env_label(),
+                "model_cache_hint": _local_asr_model_cache_hint(),
+                "logs": list(_LOCAL_ASR_LOGS),
+            }
+        _LOCAL_ASR_LOGS.clear()
+        if installer == "uv":
+            start_log = "检测到当前环境无 pip，已自动改用 uv pip 安装 faster-whisper（内置 PyAV，无需单独安装 ffmpeg）…"
+        elif installer == "ensurepip+pip":
+            start_log = "检测到当前环境无 pip，正在先通过 ensurepip 初始化 pip，随后安装 faster-whisper…"
+        else:
+            start_log = "正在启动 pip 安装 faster-whisper（内置 PyAV，无需单独安装 ffmpeg）…"
+        _LOCAL_ASR_LOGS.append(start_log)
+        _LOCAL_ASR_STATUS["state"] = "installing"
+        _LOCAL_ASR_STATUS["message"] = "正在安装 faster-whisper，首次下载可能需要 1-3 分钟，请勿关闭服务…"
+        _LOCAL_ASR_STATUS["error"] = ""
+        _LOCAL_ASR_STATUS["started_at"] = time.time()
+        _LOCAL_ASR_STATUS["finished_at"] = None
+        snapshot = {
+            "installed": False,
+            "state": _LOCAL_ASR_STATUS["state"],
+            "message": _LOCAL_ASR_STATUS["message"],
+            "error": "",
+            "started_at": _LOCAL_ASR_STATUS["started_at"],
+            "finished_at": None,
+            "env_label": _local_asr_env_label(),
+            "model_cache_hint": _local_asr_model_cache_hint(),
+            "logs": list(_LOCAL_ASR_LOGS),
+        }
+
+    worker = threading.Thread(
+        target=_run_local_asr_install_worker,
+        args=(cmd, installer, extra_env),
+        daemon=True,
+    )
+    worker.start()
+    return "started", snapshot
+
+
+def start_local_asr_uninstall() -> tuple[str, dict[str, Any]]:
+    """
+    启动后台卸载 faster-whisper（仅卸载当前环境中的 faster-whisper 包，不删模型缓存）。
+
+    返回值: (outcome, status_dict)，outcome 为 "started" | "already_uninstalled" | "busy"。
+    """
+    uninstaller, cmd = _plan_local_asr_uninstall()
+    with _LOCAL_ASR_LOCK:
+        if _LOCAL_ASR_STATUS["state"] in ("installing", "uninstalling"):
+            return "busy", {
+                "installed": _LOCAL_ASR_STATUS["state"] == "uninstalling",
+                "state": _LOCAL_ASR_STATUS["state"],
+                "message": _LOCAL_ASR_STATUS["message"],
+                "error": _LOCAL_ASR_STATUS["error"],
+                "started_at": _LOCAL_ASR_STATUS["started_at"],
+                "finished_at": _LOCAL_ASR_STATUS["finished_at"],
+                "env_label": _local_asr_env_label(),
+                "model_cache_hint": _local_asr_model_cache_hint(),
+                "logs": list(_LOCAL_ASR_LOGS),
+            }
+        if not be.check_faster_whisper(force_refresh=True):
+            _LOCAL_ASR_STATUS["state"] = "idle"
+            _LOCAL_ASR_STATUS["message"] = "当前环境未安装 faster-whisper，无需卸载"
+            _LOCAL_ASR_STATUS["error"] = ""
+            return "already_uninstalled", {
+                "installed": False,
+                "state": _LOCAL_ASR_STATUS["state"],
+                "message": _LOCAL_ASR_STATUS["message"],
+                "error": "",
+                "started_at": _LOCAL_ASR_STATUS["started_at"],
+                "finished_at": _LOCAL_ASR_STATUS["finished_at"],
+                "env_label": _local_asr_env_label(),
+                "model_cache_hint": _local_asr_model_cache_hint(),
+                "logs": list(_LOCAL_ASR_LOGS),
+            }
+        _LOCAL_ASR_LOGS.clear()
+        _LOCAL_ASR_LOGS.append(f"正在通过 {uninstaller} 从当前环境卸载 faster-whisper…")
+        _LOCAL_ASR_STATUS["state"] = "uninstalling"
+        _LOCAL_ASR_STATUS["message"] = "正在卸载 faster-whisper，请稍候…"
+        _LOCAL_ASR_STATUS["error"] = ""
+        _LOCAL_ASR_STATUS["started_at"] = time.time()
+        _LOCAL_ASR_STATUS["finished_at"] = None
+        snapshot = {
+            "installed": True,
+            "state": _LOCAL_ASR_STATUS["state"],
+            "message": _LOCAL_ASR_STATUS["message"],
+            "error": "",
+            "started_at": _LOCAL_ASR_STATUS["started_at"],
+            "finished_at": None,
+            "env_label": _local_asr_env_label(),
+            "model_cache_hint": _local_asr_model_cache_hint(),
+            "logs": list(_LOCAL_ASR_LOGS),
+        }
+
+    worker = threading.Thread(
+        target=_run_local_asr_uninstall_worker,
+        args=(cmd, uninstaller),
+        daemon=True,
+    )
+    worker.start()
+    return "started", snapshot
+
+
 def safe_resolve_output_folder(base_dir: Path, folder_name: str) -> Path:
     """安全解析 output 目录下的直接子文件夹，防止路径穿越。"""
     if not folder_name or folder_name in {".", ".."}:
@@ -303,6 +802,7 @@ def list_history(output_dir: Path) -> list[dict[str, Any]]:
                 "part": meta.get("part", ""),
                 "duration": meta.get("duration", 0),
                 "source": meta.get("source", ""),
+                "elapsed_seconds": meta.get("elapsed_seconds"),
                 "updated_at": mtime,
                 "has_srt": (entry / "subtitle.srt").is_file(),
                 "has_txt": (entry / "subtitle.txt").is_file(),
@@ -384,7 +884,13 @@ def run_extraction(
     output_dir: Path,
     page: int | str = 1,
     asr_key: str = "",
-    asr_model: str = be.SILICONFLOW_ASR_MODEL,
+    asr_model: str = "",
+    asr_provider: str = be.DEFAULT_ASR_PROVIDER,
+    asr_device: str = be.LOCAL_ASR_DEFAULT_DEVICE,
+    asr_compute_type: str = be.LOCAL_ASR_DEFAULT_COMPUTE_TYPE,
+    asr_language: str = be.LOCAL_ASR_DEFAULT_LANGUAGE,
+    asr_model_dir: str | None = None,
+    asr_vad_filter: bool = True,
     proxy: str | None = None,
     use_ytdlp: bool = False,
     ssl_verify: bool = True,
@@ -395,9 +901,14 @@ def run_extraction(
     bvid = parsed["bvid"]
     logs: list[str] = []
 
+    run_t0 = time.perf_counter()
     logs.append(f"[1/5] 获取视频信息 ({bvid})...")
     info = be.fetch_video_info(bvid, ssl_verify=ssl_verify, proxy=proxy)
-    logs.append(f"标题: {info['title']} | UP主: {info['author']} | 分P数: {len(info['pages'])}")
+    info_elapsed = time.perf_counter() - run_t0
+    logs.append(
+        f"标题: {info['title']} | UP主: {info['author']} | 分P数: {len(info['pages'])} "
+        f"| 耗时 {be.fmt_elapsed(info_elapsed)}"
+    )
 
     if page == "all":
         pages = info["pages"]
@@ -433,33 +944,51 @@ def run_extraction(
                     results.append(read_result_folder(cached_folder, cached=True))
                     continue
 
+        page_t0 = time.perf_counter()
+        timing: dict[str, float] = {}
         logs.append("[2/5] 检测字幕...")
         subs = be.fetch_subtitle_list(bvid, cid, ssl_verify=ssl_verify, proxy=proxy)
         target = be.find_best_subtitle(subs)
 
+        extra_meta: dict[str, Any] = {}
         if target and target.get("subtitle_url"):
             lang = target.get("lan_doc", target.get("lan", "未知"))
             logs.append(f"发现字幕 ({lang})，直接提取")
+            sub_t0 = time.perf_counter()
             txt, body = _download_subtitle_with_proxy(
                 target["subtitle_url"],
                 ssl_verify=ssl_verify,
                 proxy=proxy,
             )
             srt, _ = be.body_to_srt(body)
+            sub_elapsed = time.perf_counter() - sub_t0
+            timing["subtitle_seconds"] = round(sub_elapsed, 2)
+            logs.append(f"字幕下载完成 ({be.fmt_elapsed(sub_elapsed)})")
             source = "bilibili_subtitle"
             subtitle_lang = lang
+            timestamp_mode = "exact"
         else:
             logs.append("无可用字幕，准备下载音频并走 ASR 转写...")
-            if not asr_key:
+            try:
+                provider = be.resolve_asr_provider(asr_provider, asr_key)
+            except RuntimeError as e:
+                raise ValueError(str(e)) from e
+            resolved_model = (asr_model or "").strip() or be.default_asr_model_for_provider(provider)
+            if provider == "siliconflow" and not (asr_key or "").strip():
                 raise ValueError(
-                    "该分P没有官方/AI字幕，需要 ASR 转写。"
+                    "已选择硅基流动 ASR，但未填写 API Key。"
                     "请在高级选项中填写硅基流动 API Key，或设置环境变量 SILICONFLOW_API_KEY。"
+                )
+            if provider == "faster-whisper" and not be.check_faster_whisper():
+                raise ValueError(
+                    "未安装 faster-whisper，请先执行: pip install faster-whisper"
                 )
             audio_path = output_dir / ".temp" / f"{bvid}_p{page_num}.m4a"
             audio_path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 mode_label = "yt-dlp" if use_ytdlp else "直链"
                 logs.append(f"[3/5] 下载音频（{mode_label}）...")
+                dl_t0 = time.perf_counter()
                 if use_ytdlp:
                     be.download_audio_ytdlp(bvid, str(audio_path), proxy)
                 else:
@@ -472,20 +1001,51 @@ def run_extraction(
                         ssl_verify=ssl_verify,
                         proxy=proxy,
                     )
+                dl_elapsed = time.perf_counter() - dl_t0
+                timing["download_seconds"] = round(dl_elapsed, 2)
                 size_mb = audio_path.stat().st_size / 1024 / 1024
-                logs.append(f"音频下载完成: {size_mb:.1f} MB")
+                logs.append(f"音频下载完成: {size_mb:.1f} MB ({be.fmt_elapsed(dl_elapsed)})")
 
-                logs.append(f"[4/5] ASR 语音转文字 ({asr_model})...")
-                txt, _ = be.transcribe_siliconflow(
-                    str(audio_path),
-                    asr_key,
-                    asr_model,
-                    proxy=proxy,
-                    ssl_verify=ssl_verify,
-                )
-                srt, _ = be.asr_text_to_srt(txt)
-                source = "asr_siliconflow"
-                subtitle_lang = f"ASR ({asr_model})"
+                logs.append(f"[4/5] ASR 语音转文字 ({provider}: {resolved_model})...")
+                asr_t0 = time.perf_counter()
+                if provider == "faster-whisper":
+                    txt, segments, whisper_meta = be.transcribe_faster_whisper(
+                        str(audio_path),
+                        model_name=resolved_model,
+                        device=asr_device,
+                        compute_type=asr_compute_type,
+                        language=asr_language,
+                        model_dir=asr_model_dir,
+                        vad_filter=asr_vad_filter,
+                    )
+                    srt, _ = be.segments_to_srt(segments)
+                    source = "asr_faster_whisper"
+                    if whisper_meta.get("fallback_warning"):
+                        logs.append(f"⚠ {whisper_meta['fallback_warning']}")
+                    detected_lang = whisper_meta.get("language")
+                    lang_suffix = f", {detected_lang}" if detected_lang else ""
+                    subtitle_lang = f"faster-whisper ({resolved_model}{lang_suffix})"
+                    timestamp_mode = "exact"
+                    extra_meta = {
+                        "asr_model": resolved_model,
+                        "asr_language": detected_lang,
+                    }
+                else:
+                    txt, _ = be.transcribe_siliconflow(
+                        str(audio_path),
+                        asr_key,
+                        resolved_model,
+                        proxy=proxy,
+                        ssl_verify=ssl_verify,
+                    )
+                    srt, _ = be.asr_text_to_srt(txt)
+                    source = "asr_siliconflow"
+                    subtitle_lang = f"ASR ({resolved_model})"
+                    timestamp_mode = "estimated"
+                    extra_meta = {"asr_model": resolved_model}
+                asr_elapsed = time.perf_counter() - asr_t0
+                timing["asr_seconds"] = round(asr_elapsed, 2)
+                logs.append(f"ASR 转写完成 ({be.fmt_elapsed(asr_elapsed)})")
             finally:
                 try:
                     if audio_path.exists():
@@ -493,6 +1053,8 @@ def run_extraction(
                 except OSError:
                     pass
 
+        page_elapsed = round(time.perf_counter() - page_t0, 2)
+        timing["total_seconds"] = page_elapsed
         logs.append("[5/5] 保存字幕...")
         metadata: dict[str, Any] = {
             "bvid": bvid,
@@ -505,7 +1067,11 @@ def run_extraction(
             "duration": p.get("duration", 0),
             "source": source,
             "subtitle_lang": subtitle_lang,
+            "timestamp_mode": timestamp_mode,
+            "elapsed_seconds": page_elapsed,
+            "timing": timing,
             "extractor_version": be.__version__,
+            **extra_meta,
         }
         out_str = be.save_output(str(output_dir), bvid, part_title, page_num, srt, txt, metadata)
         out_path = Path(out_str).resolve()
@@ -513,10 +1079,11 @@ def run_extraction(
         if cache:
             with _CACHE_LOCK:
                 cache.set(bvid, cid, dict(metadata))
-        logs.append(f"✓ 已保存文件夹: {out_path.name}")
+        logs.append(f"✓ 已保存文件夹: {out_path.name} (耗时 {be.fmt_elapsed(page_elapsed)})")
         results.append(read_result_folder(out_path, cached=False))
 
-    logs.append(f"完成，共处理 {len(results)} 个分P")
+    run_elapsed = round(time.perf_counter() - run_t0, 2)
+    logs.append(f"完成，共处理 {len(results)} 个分P，总耗时 {be.fmt_elapsed(run_elapsed)}")
     return {
         "parsed": parsed,
         "video": {
@@ -527,6 +1094,7 @@ def run_extraction(
             "duration": info["duration"],
             "page_count": len(info["pages"]),
         },
+        "elapsed_seconds": run_elapsed,
         "logs": logs,
         "results": results,
     }
@@ -569,6 +1137,17 @@ def make_handler():
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # 保持控制台输出简洁
             print(f"[{self.address_string()}] {format % args}")
+
+        def _is_same_origin(self) -> bool:
+            """若请求携带 Origin 头，则校验其与 Host 同源，降低跨站触发风险。"""
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin:
+                return True
+            host = (self.headers.get("Host") or "").strip().lower()
+            parsed_origin = urllib.parse.urlparse(origin)
+            if parsed_origin.scheme not in {"http", "https"}:
+                return False
+            return parsed_origin.netloc.lower() == host
 
         def _send_bytes(
             self,
@@ -642,14 +1221,36 @@ def make_handler():
                 return
 
             if path == "/api/config":
+                asr_status = get_local_asr_status(refresh=False)
                 self._send_json(HTTPStatus.OK, {
                     "ok": True,
                     "version": be.__version__,
+                    "default_asr_provider": be.DEFAULT_ASR_PROVIDER,
                     "default_asr_model": be.SILICONFLOW_ASR_MODEL,
+                    "default_local_asr_model": be.LOCAL_ASR_DEFAULT_MODEL,
+                    "local_asr_models": [
+                        {"value": value, "label": label}
+                        for value, label in be.LOCAL_ASR_MODELS
+                    ],
+                    "default_local_asr_device": be.LOCAL_ASR_DEFAULT_DEVICE,
+                    "default_local_asr_compute_type": be.LOCAL_ASR_DEFAULT_COMPUTE_TYPE,
+                    "default_local_asr_language": be.LOCAL_ASR_DEFAULT_LANGUAGE,
+                    "local_asr_languages": [
+                        {"value": value, "label": label}
+                        for value, label in be.LOCAL_ASR_LANGUAGES
+                    ],
                     "ytdlp_available": be.check_ytdlp(),
+                    "faster_whisper_available": asr_status["installed"],
+                    "local_asr_install_state": asr_status["state"],
                     "has_env_asr_key": bool(os.environ.get("SILICONFLOW_API_KEY", "").strip()),
                     "has_env_proxy": bool(os.environ.get("BILI_PROXY", "").strip()),
+                    "has_env_asr_model_dir": bool(os.environ.get("BILI_ASR_MODEL_DIR", "").strip()),
                 })
+                return
+
+            if path == "/api/local-asr/status":
+                refresh = _parse_bool(qs.get("refresh", ["0"])[0], default=False)
+                self._send_json(HTTPStatus.OK, {"ok": True, **get_local_asr_status(refresh=refresh)})
                 return
 
             if path == "/api/history":
@@ -785,11 +1386,94 @@ def make_handler():
                 })
                 return
 
+            if path == "/api/local-asr/install":
+                if not self._is_same_origin():
+                    self._send_error_json(HTTPStatus.FORBIDDEN, "拒绝跨源触发依赖安装")
+                    return
+                proxy = (str(body.get("proxy") or "").strip()
+                         or os.environ.get("BILI_PROXY", "").strip()
+                         or None)
+                try:
+                    outcome, status_data = start_local_asr_install(proxy=proxy)
+                except ValueError as e:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(e))
+                    return
+                except RuntimeError as e:
+                    self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
+                    return
+                if outcome == "busy":
+                    self._send_json(HTTPStatus.CONFLICT, {
+                        "ok": False,
+                        "error": "本地 ASR 正在安装中，请稍候",
+                        **status_data,
+                    })
+                    return
+                if outcome == "already_installed":
+                    self._send_json(HTTPStatus.OK, {
+                        "ok": True,
+                        "already_installed": True,
+                        **status_data,
+                    })
+                    return
+                self._send_json(HTTPStatus.ACCEPTED, {
+                    "ok": True,
+                    "started": True,
+                    **status_data,
+                })
+                return
+
+            if path == "/api/local-asr/uninstall":
+                if not self._is_same_origin():
+                    self._send_error_json(HTTPStatus.FORBIDDEN, "拒绝跨源触发依赖卸载")
+                    return
+                try:
+                    outcome, status_data = start_local_asr_uninstall()
+                except RuntimeError as e:
+                    self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
+                    return
+                if outcome == "busy":
+                    self._send_json(HTTPStatus.CONFLICT, {
+                        "ok": False,
+                        "error": "本地 ASR 正在处理安装或卸载任务，请稍候",
+                        **status_data,
+                    })
+                    return
+                if outcome == "already_uninstalled":
+                    self._send_json(HTTPStatus.OK, {
+                        "ok": True,
+                        "already_uninstalled": True,
+                        **status_data,
+                    })
+                    return
+                self._send_json(HTTPStatus.ACCEPTED, {
+                    "ok": True,
+                    "started": True,
+                    **status_data,
+                })
+                return
+
             if path == "/api/extract":
                 raw_input = body.get("input", "")
+                asr_provider = str(body.get("asr_provider") or be.DEFAULT_ASR_PROVIDER).strip().lower()
                 asr_key = (str(body.get("asr_key") or "").strip()
                            or os.environ.get("SILICONFLOW_API_KEY", "").strip())
-                asr_model = str(body.get("asr_model") or "").strip() or be.SILICONFLOW_ASR_MODEL
+                asr_local_model = str(body.get("asr_local_model") or "").strip()
+                raw_asr_model = str(body.get("asr_model") or "").strip()
+                if asr_provider == "faster-whisper":
+                    asr_model = asr_local_model or raw_asr_model
+                elif asr_provider == "siliconflow":
+                    asr_model = raw_asr_model
+                else:
+                    # auto 模式下仅当确认无云端 Key 时才采用本地下拉模型，避免误传给硅基流动
+                    asr_model = raw_asr_model or (asr_local_model if not asr_key else "")
+                asr_device = str(body.get("asr_device") or "").strip() or be.LOCAL_ASR_DEFAULT_DEVICE
+                asr_compute_type = (
+                    str(body.get("asr_compute_type") or "").strip()
+                    or be.LOCAL_ASR_DEFAULT_COMPUTE_TYPE
+                )
+                asr_language = str(body.get("asr_language") or "").strip() or be.LOCAL_ASR_DEFAULT_LANGUAGE
+                asr_model_dir = (os.environ.get("BILI_ASR_MODEL_DIR", "").strip() or None)
+                asr_vad_filter = _parse_bool(body.get("asr_vad_filter"), default=True)
                 proxy = (str(body.get("proxy") or "").strip()
                          or os.environ.get("BILI_PROXY", "").strip()
                          or None)
@@ -805,6 +1489,12 @@ def make_handler():
                         page=page,
                         asr_key=asr_key,
                         asr_model=asr_model,
+                        asr_provider=asr_provider,
+                        asr_device=asr_device,
+                        asr_compute_type=asr_compute_type,
+                        asr_language=asr_language,
+                        asr_model_dir=asr_model_dir,
+                        asr_vad_filter=asr_vad_filter,
                         proxy=proxy,
                         use_ytdlp=use_ytdlp,
                         ssl_verify=ssl_verify,

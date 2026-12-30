@@ -135,7 +135,49 @@ python bili_subtitle_extractor.py https://www.bilibili.com/video/BV1xx411c7mD
   output/BV1xx411c7mD_p1_第一部分
 ```
 
-### 无字幕时配 ASR Key
+### 无字幕时配 ASR（云端或本地二选一）
+
+**方式 A：本地 `faster-whisper`（推荐，免 API Key，真实时间戳）**
+
+1. **Web 前端一键安装（最省事）**
+
+```bash
+python web_app.py
+```
+
+启动后顶部会实时显示「本地 ASR 未安装 · 点击安装 / 本地 ASR 已就绪」：
+- 点击顶部状态徽章（或展开「高级选项」），点击 **「一键安装 faster-whisper」** 即可自动安装到当前运行环境（可先在下方填写 HTTP 代理）；
+- 安装完成后状态会自动切换为 **「已安装 / 本地 ASR 已就绪」**，**无需重启服务**，直接提取无字幕视频即可；
+- 若查询视频时检测到无字幕分P且未配置 Key / 本地 ASR，页面也会直接弹出「一键安装本地 ASR」快捷按钮。
+
+2. **命令行安装与使用**
+
+```powershell
+# 在虚拟环境中按需安装（内置 PyAV，直接解码 .m4a，无需单独安装 ffmpeg）
+.venv\Scripts\python.exe -m pip install faster-whisper
+
+# 显式使用本地 ASR
+.venv\Scripts\python.exe bili_subtitle_extractor.py BV1xx411c7mD --asr-provider faster-whisper --asr-model small
+```
+
+Linux / macOS 或全局环境将 `.venv\Scripts\python.exe` 换成 `python` 即可：
+
+```bash
+pip install faster-whisper
+python bili_subtitle_extractor.py BV1xx411c7mD --asr-provider faster-whisper --asr-model small
+```
+
+- **安装位置与卸载**：
+  - Python 包始终安装到**当前运行环境**（如项目 `.venv/Lib/site-packages`），不会修改全局 Python；无 `pip` 的 `uv` 虚拟环境会自动改用 `uv pip` 或 `ensurepip`。
+  - 模型权重默认缓存在 Hugging Face 目录（`~/.cache/huggingface/hub`，Windows 即 `%USERPROFILE%\.cache\huggingface\hub`），或由环境变量 `BILI_ASR_MODEL_DIR` / `--asr-model-dir` 指定（独立于 `output/.cache`）。
+  - Web 前端安装后会在状态卡片提供 **「卸载」** 按钮，仅卸载当前环境中的 `faster-whisper` 包，不会误删共享依赖或模型缓存；命令行也可执行 `uv pip uninstall --python .venv\Scripts\python.exe faster-whisper` 或 `python -m pip uninstall faster-whisper`。
+- **硬件建议**：
+  - 纯 CPU：建议加 `--asr-device cpu --asr-compute-type int8`
+  - NVIDIA 显卡：默认 `auto` 即可，或显式 `--asr-device cuda --asr-compute-type float16`
+- **自定义模型目录**：可设环境变量 `BILI_ASR_MODEL_DIR` 或传 `--asr-model-dir`（独立于 `output/.cache`，避免与 24h 字幕结果缓存混用）
+- **自动回退**：装好 `faster-whisper` 且未设置 `SILICONFLOW_API_KEY` 时，默认 `--asr-provider auto` 也会自动走本地识别
+
+**方式 B：硅基流动 API（零额外依赖）**
 
 ```bash
 export SILICONFLOW_API_KEY="sk-xxx"        # Linux / macOS
@@ -143,7 +185,7 @@ $env:SILICONFLOW_API_KEY="sk-xxx"          # Windows PowerShell
 python bili_subtitle_extractor.py BV1xx411c7mD --asr-key sk-xxx   # 也可直接传参
 ```
 
-> ⚠️ Key 只走环境变量或命令行参数，**不要写进仓库文件**。无字幕且没给 Key 时，脚本会明确报错而不是默默跳过。
+> ⚠️ Key 只走环境变量或命令行参数，**不要写进仓库文件**。无字幕且既没给 Key 也没装 `faster-whisper` 时，脚本会明确报错而不是默默跳过。
 
 ### 自测
 
@@ -167,8 +209,14 @@ bili-subtitle-extractor 1.0.0
 | `bvid` | BV 号或包含 BV 号的 URL（必填） | — |
 | `-o, --output-dir` | 输出目录 | `./output` |
 | `-p, --page` | 分P页码，`all` 为全部 | `1` |
-| `--asr-key` | 硅基流动 API Key | 环境变量 `SILICONFLOW_API_KEY` |
-| `--asr-model` | ASR 模型 | `FunAudioLLM/SenseVoiceSmall` |
+| `--asr-provider` | ASR 引擎：`auto` / `siliconflow` / `faster-whisper` | `auto` |
+| `--asr-key` | 硅基流动 API Key（云端模式需要） | 环境变量 `SILICONFLOW_API_KEY` |
+| `--asr-model` | ASR 模型（留空按引擎默认：`FunAudioLLM/SenseVoiceSmall` 或 `small`） | 按引擎默认 |
+| `--asr-device` | 本地 ASR 设备：`auto` / `cpu` / `cuda` | `auto` |
+| `--asr-compute-type` | 本地 ASR 计算精度：`default` / `int8` / `float16` / `int8_float16` / `float32` | `default` |
+| `--asr-language` | 本地 ASR 语言代码：`auto` / `zh` / `en` / `ja` 等 | `auto` |
+| `--asr-model-dir` | 本地 ASR 模型缓存目录 | 环境变量 `BILI_ASR_MODEL_DIR` 或 HF 默认缓存 |
+| `--no-asr-vad` | 关闭本地 ASR 的 Silero VAD 静音过滤 | 关（默认开启 VAD） |
 | `--use-yt-dlp` | 用 yt-dlp 下载音频（兜底，需自行安装） | 关 |
 | `--proxy` | HTTP 代理（对所有请求生效） | 环境变量 `BILI_PROXY` |
 | `--no-ssl-verify` | 跳过 SSL 验证（不推荐） | 关 |

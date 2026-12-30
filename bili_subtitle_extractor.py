@@ -8,13 +8,16 @@ B站字幕提取工具 — 输入 BV 号，自动下载字幕。
 """
 
 import argparse
+import gc
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import uuid
@@ -34,9 +37,35 @@ BILI_API_VIDEO_INFO = "https://api.bilibili.com/x/web-interface/view"
 BILI_API_PLAYER = "https://api.bilibili.com/x/player/v2"
 BILI_API_PLAYURL = "https://api.bilibili.com/x/player/playurl"
 
-# 硅基流动 ASR（默认）
+# 硅基流动 ASR（默认云端）
 SILICONFLOW_ASR_URL = "https://api.siliconflow.cn/v1/audio/transcriptions"
 SILICONFLOW_ASR_MODEL = "FunAudioLLM/SenseVoiceSmall"
+
+# 本地 ASR（可选依赖：faster-whisper）
+DEFAULT_ASR_PROVIDER = "auto"
+ASR_PROVIDERS = ("auto", "siliconflow", "faster-whisper")
+LOCAL_ASR_DEFAULT_MODEL = "small"
+LOCAL_ASR_MODELS = (
+    ("tiny", "tiny（最快 · 约 75MB）"),
+    ("base", "base（很快 · 约 145MB）"),
+    ("small", "small（均衡推荐 · 约 465MB）"),
+    ("medium", "medium（较高精度 · 约 1.5GB）"),
+    ("large-v3-turbo", "large-v3-turbo（高精度较快 · 约 1.6GB）"),
+    ("large-v3", "large-v3（最高精度 · 约 3.1GB）"),
+)
+LOCAL_ASR_DEFAULT_DEVICE = "auto"
+LOCAL_ASR_DEFAULT_COMPUTE_TYPE = "default"
+LOCAL_ASR_DEFAULT_LANGUAGE = "auto"
+LOCAL_ASR_LANGUAGES = (
+    ("auto", "auto（自动检测）"),
+    ("zh-hans", "zh-hans（简体中文 · 推荐）"),
+    ("zh-hant", "zh-hant（繁体中文）"),
+    ("zh", "zh（中文 · 模型默认）"),
+    ("en", "en（英语）"),
+    ("ja", "ja（日语）"),
+    ("ko", "ko（韩语）"),
+    ("yue", "yue（粤语）"),
+)
 
 # BV 号正则
 BV_RE = re.compile(r"^BV[a-zA-Z0-9]{10}$")
@@ -47,8 +76,16 @@ ILLEGAL_CHARS = re.compile(r'[\\/:*?"<>|]')
 # 缓存有效期（秒）
 CACHE_TTL = 86400  # 24 小时
 
-# yt-dlp 检测缓存
+# 可选依赖检测缓存
 _YTDLP_AVAILABLE = None
+_FASTER_WHISPER_AVAILABLE = None
+
+# faster-whisper 模型缓存与推理锁（多线程 Web 服务与多分P复用同一实例）
+_WHISPER_MODELS: dict[tuple[str, str, str, str | None], object] = {}
+_WHISPER_MODEL_LOCK = threading.Lock()
+_WHISPER_INFER_LOCK = threading.Lock()
+_NVIDIA_DLL_DIRS_REGISTERED: set[str] = set()
+_NVIDIA_DLL_HANDLES: list[object] = []
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -132,6 +169,23 @@ def fmt_srt_time(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
 
 
+def fmt_elapsed(seconds: float) -> str:
+    """秒数 → 紧凑耗时文本（如 0.42s / 12.3s / 1m 05.2s / 1h 02m 03s）。"""
+    sec = max(0.0, float(seconds))
+    if sec < 10:
+        return f"{sec:.2f}s"
+    if sec < 60:
+        return f"{sec:.1f}s"
+    total_int = int(sec)
+    h = total_int // 3600
+    m = (total_int % 3600) // 60
+    if h > 0:
+        s = total_int % 60
+        return f"{h}h {m:02d}m {s:02d}s"
+    s = sec - m * 60
+    return f"{m}m {s:04.1f}s"
+
+
 def check_ytdlp() -> bool:
     """检测 yt-dlp 是否可用（结果缓存）。"""
     global _YTDLP_AVAILABLE
@@ -143,6 +197,59 @@ def check_ytdlp() -> bool:
     except (FileNotFoundError, subprocess.TimeoutExpired):
         _YTDLP_AVAILABLE = False
     return _YTDLP_AVAILABLE
+
+
+def check_faster_whisper(force_refresh: bool = False) -> bool:
+    """检测 faster-whisper 是否可用（仅查 spec，不触发重型导入，结果缓存）。"""
+    global _FASTER_WHISPER_AVAILABLE
+    if force_refresh:
+        importlib.invalidate_caches()
+        _FASTER_WHISPER_AVAILABLE = None
+    if _FASTER_WHISPER_AVAILABLE is not None:
+        return _FASTER_WHISPER_AVAILABLE
+    try:
+        _FASTER_WHISPER_AVAILABLE = importlib.util.find_spec("faster_whisper") is not None
+    except (ImportError, ValueError):
+        _FASTER_WHISPER_AVAILABLE = False
+    return _FASTER_WHISPER_AVAILABLE
+
+
+def default_asr_model_for_provider(provider: str) -> str:
+    """返回指定 ASR 引擎的默认模型名。"""
+    if provider == "faster-whisper":
+        return LOCAL_ASR_DEFAULT_MODEL
+    return SILICONFLOW_ASR_MODEL
+
+
+def resolve_asr_provider(
+    asr_provider: str = DEFAULT_ASR_PROVIDER,
+    asr_key: str = "",
+    faster_whisper_available: bool | None = None,
+) -> str:
+    """
+    解析最终使用的 ASR 引擎。
+
+    auto 策略：有硅基流动 Key 时沿用云端（向后兼容）；否则若已安装
+    faster-whisper 则自动走本地识别。
+    """
+    provider = (asr_provider or DEFAULT_ASR_PROVIDER).strip().lower()
+    if provider not in ASR_PROVIDERS:
+        raise ValueError(
+            f"不支持的 ASR 引擎: {asr_provider}（可选: {', '.join(ASR_PROVIDERS)}）"
+        )
+    if provider in ("siliconflow", "faster-whisper"):
+        return provider
+    if (asr_key or "").strip():
+        return "siliconflow"
+    if faster_whisper_available is None:
+        faster_whisper_available = check_faster_whisper()
+    if faster_whisper_available:
+        return "faster-whisper"
+    raise RuntimeError(
+        "无字幕，需要 ASR 转写。请任选其一："
+        "1) 设置环境变量 SILICONFLOW_API_KEY 或传参 --asr-key；"
+        "2) 安装可选本地引擎: pip install faster-whisper"
+    )
 
 
 def extract_bvid(url_or_id: str) -> str:
@@ -409,6 +516,270 @@ def transcribe_siliconflow(audio_path: str, api_key: str,
     return result.get("text", ""), result
 
 
+def _register_nvidia_dll_dirs() -> None:
+    """
+    在 Windows 上自动注册 site-packages/nvidia/*/bin。
+
+    需要同时保留 os.add_dll_directory() 返回的句柄，并将目录前置到 PATH，
+    否则 ctranslate2 等原生库调用 LoadLibrary 加载 cublas64_12.dll 会找不到依赖。
+    """
+    if sys.platform != "win32":
+        return
+    new_dirs: list[str] = []
+    for root in (sys.prefix, sys.base_prefix):
+        nvidia_dir = os.path.join(root, "Lib", "site-packages", "nvidia")
+        if not os.path.isdir(nvidia_dir):
+            continue
+        try:
+            entries = sorted(os.listdir(nvidia_dir))
+        except OSError:
+            continue
+        for name in entries:
+            bin_dir = os.path.join(nvidia_dir, name, "bin")
+            if os.path.isdir(bin_dir) and bin_dir not in _NVIDIA_DLL_DIRS_REGISTERED:
+                _NVIDIA_DLL_DIRS_REGISTERED.add(bin_dir)
+                new_dirs.append(bin_dir)
+                if hasattr(os, "add_dll_directory"):
+                    try:
+                        # 必须持有返回句柄，否则对象被回收后目录会被立即注销
+                        _NVIDIA_DLL_HANDLES.append(os.add_dll_directory(bin_dir))
+                    except OSError:
+                        pass
+    if new_dirs:
+        current_path = os.environ.get("PATH", "")
+        existing = {p.rstrip("\\/").lower() for p in current_path.split(os.pathsep) if p}
+        prepend = [d for d in new_dirs if d.rstrip("\\/").lower() not in existing]
+        if prepend:
+            os.environ["PATH"] = os.pathsep.join(prepend + ([current_path] if current_path else []))
+
+
+def _is_missing_cuda_lib_error(exc: Exception) -> bool:
+    """判断异常是否由缺失 CUDA/cuBLAS/cuDNN 动态库引起。"""
+    msg = str(exc).lower()
+    cuda_tokens = ("cublas", "cudnn", "cudart", "cufft", "curand", "libcuda", "cuda")
+    missing_tokens = ("not found", "cannot be loaded", "no such file", "could not locate")
+    return any(t in msg for t in cuda_tokens) and any(m in msg for m in missing_tokens)
+
+
+def _format_missing_cuda_error(orig: Exception) -> str:
+    return (
+        f"CUDA 运行库缺失（{orig}）。"
+        "请任选其一：1) 将设备改为 auto 或 cpu（计算精度推荐 int8）；"
+        "2) 安装 CUDA 12 运行库（nvidia-cublas-cu12 nvidia-cudnn-cu12）或 NVIDIA CUDA Toolkit 12。"
+    )
+
+
+def _get_whisper_model(
+    model_name: str,
+    device: str,
+    compute_type: str,
+    model_dir: str | None = None,
+):
+    """按参数缓存并懒加载 faster-whisper 模型实例。"""
+    _register_nvidia_dll_dirs()
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as e:
+        raise RuntimeError(
+            "未安装 faster-whisper，请先执行: pip install faster-whisper"
+        ) from e
+
+    download_root = os.path.abspath(model_dir) if model_dir else None
+    cache_key = (model_name, device, compute_type, download_root)
+    with _WHISPER_MODEL_LOCK:
+        model = _WHISPER_MODELS.get(cache_key)
+        if model is None:
+            kwargs = {"device": device, "compute_type": compute_type}
+            if download_root:
+                kwargs["download_root"] = download_root
+            model = WhisperModel(model_name, **kwargs)
+            _WHISPER_MODELS[cache_key] = model
+        return model
+
+
+def clear_whisper_models() -> int:
+    """释放已缓存的 faster-whisper 模型引用（卸载或回收内存前调用）。"""
+    with _WHISPER_INFER_LOCK:
+        with _WHISPER_MODEL_LOCK:
+            count = len(_WHISPER_MODELS)
+            _WHISPER_MODELS.clear()
+    if count:
+        gc.collect()
+    return count
+
+
+def _decode_audio_with_pyav(audio_path: str, sampling_rate: int = 16000):
+    """
+    兼容新版 PyAV（已移除 av.open 的 metadata_errors 参数）。
+    将音频解码为 16kHz 单声道 float32 波形数组，供 faster-whisper 直接推理。
+    """
+    import io
+
+    import av
+    import numpy as np
+
+    resampler = av.audio.resampler.AudioResampler(
+        format="s16",
+        layout="mono",
+        rate=sampling_rate,
+    )
+    raw_buffer = io.BytesIO()
+    with av.open(audio_path, mode="r") as container:
+        frames = container.decode(audio=0)
+        while True:
+            try:
+                frame = next(frames)
+            except StopIteration:
+                break
+            except av.error.InvalidDataError:
+                continue
+            for resampled in resampler.resample(frame):
+                raw_buffer.write(resampled.to_ndarray())
+        for resampled in resampler.resample(None):
+            raw_buffer.write(resampled.to_ndarray())
+
+    del resampler
+    gc.collect()
+    return np.frombuffer(raw_buffer.getbuffer(), dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def _evict_whisper_model(
+    model_name: str,
+    device: str,
+    compute_type: str,
+    model_dir: str | None = None,
+) -> None:
+    download_root = os.path.abspath(model_dir) if model_dir else None
+    cache_key = (model_name, device, compute_type, download_root)
+    with _WHISPER_MODEL_LOCK:
+        _WHISPER_MODELS.pop(cache_key, None)
+
+
+def _resolve_whisper_language(language: str) -> tuple[str | None, str | None]:
+    """将语言选项映射为 faster-whisper 的 (language, initial_prompt)。"""
+    raw = (language or "").strip().lower().replace("_", "-")
+    if not raw or raw == "auto":
+        return None, None
+    if raw in ("zh-hans", "zh-cn", "zh-sg"):
+        return "zh", "以下是普通话的句子。"
+    if raw in ("zh-hant", "zh-tw", "zh-hk", "zh-mo"):
+        return "zh", "以下是繁體中文的句子。"
+    return raw, None
+
+
+def _run_whisper_inference(
+    model,
+    audio_input,
+    audio_path: str,
+    lang: str | None,
+    vad_filter: bool,
+    initial_prompt: str | None = None,
+):
+    """执行一次 faster-whisper 推理，并兼容新版 PyAV 的 metadata_errors 移除问题。"""
+    kwargs: dict = {
+        "language": lang,
+        "vad_filter": vad_filter,
+        "beam_size": 5,
+    }
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    try:
+        raw_segments, info = model.transcribe(audio_input, **kwargs)
+    except TypeError as e:
+        # faster-whisper 1.2.x 调用 av.open(..., metadata_errors="ignore")，
+        # 新版 PyAV（如 19.x）已移除该参数；改为自行用 PyAV 解码波形后重试。
+        if "metadata_errors" not in str(e) or not isinstance(audio_input, str):
+            raise
+        audio_input = _decode_audio_with_pyav(audio_path)
+        raw_segments, info = model.transcribe(audio_input, **kwargs)
+
+    segments: list[dict] = []
+    for seg in raw_segments:
+        text = (getattr(seg, "text", "") or "").strip()
+        if not text:
+            continue
+        start = max(0.0, float(getattr(seg, "start", 0.0)))
+        end = max(start, float(getattr(seg, "end", start)))
+        segments.append({"start": start, "end": end, "text": text})
+    return segments, info, audio_input
+
+
+def transcribe_faster_whisper(
+    audio_path: str,
+    model_name: str = LOCAL_ASR_DEFAULT_MODEL,
+    device: str = LOCAL_ASR_DEFAULT_DEVICE,
+    compute_type: str = LOCAL_ASR_DEFAULT_COMPUTE_TYPE,
+    language: str = LOCAL_ASR_DEFAULT_LANGUAGE,
+    model_dir: str | None = None,
+    vad_filter: bool = True,
+) -> tuple[str, list[dict], dict]:
+    """用本地 faster-whisper 转写音频，返回 (纯文本, 真实时间戳分段, 元信息)。"""
+    resolved_model = (model_name or "").strip() or LOCAL_ASR_DEFAULT_MODEL
+    resolved_device = (device or "").strip() or LOCAL_ASR_DEFAULT_DEVICE
+    resolved_compute = (compute_type or "").strip() or LOCAL_ASR_DEFAULT_COMPUTE_TYPE
+    if resolved_compute.lower() == "auto":
+        resolved_compute = "default"
+    lang, initial_prompt = _resolve_whisper_language(language)
+
+    actual_device = resolved_device
+    actual_compute = resolved_compute
+    fallback_warning = ""
+    audio_input = audio_path
+
+    def _fallback_to_cpu(exc: Exception) -> tuple[list[dict], object]:
+        nonlocal actual_device, actual_compute, fallback_warning, audio_input
+        _evict_whisper_model(resolved_model, resolved_device, resolved_compute, model_dir=model_dir)
+        actual_device = "cpu"
+        actual_compute = "float32" if resolved_compute == "float32" else "int8"
+        fallback_warning = (
+            f"检测到 CUDA 运行库缺失（{exc}），已自动回退到 CPU ({actual_compute}) 模式继续转写"
+        )
+        print(f"  ⚠ {fallback_warning}")
+        cpu_model = _get_whisper_model(
+            resolved_model,
+            actual_device,
+            actual_compute,
+            model_dir=model_dir,
+        )
+        segs, inf, audio_input = _run_whisper_inference(
+            cpu_model, audio_input, audio_path, lang, vad_filter, initial_prompt
+        )
+        return segs, inf
+
+    with _WHISPER_INFER_LOCK:
+        try:
+            model = _get_whisper_model(
+                resolved_model,
+                resolved_device,
+                resolved_compute,
+                model_dir=model_dir,
+            )
+            segments, info, audio_input = _run_whisper_inference(
+                model, audio_input, audio_path, lang, vad_filter, initial_prompt
+            )
+        except Exception as e:
+            if not _is_missing_cuda_lib_error(e):
+                raise
+            if resolved_device.lower() == "auto":
+                segments, info = _fallback_to_cpu(e)
+            else:
+                raise RuntimeError(_format_missing_cuda_error(e)) from e
+
+    txt = "\n".join(item["text"] for item in segments)
+    meta = {
+        "language": getattr(info, "language", None),
+        "language_probability": getattr(info, "language_probability", None),
+        "duration": getattr(info, "duration", None),
+        "model": resolved_model,
+        "device": actual_device,
+        "compute_type": actual_compute,
+        "vad_filter": vad_filter,
+    }
+    if fallback_warning:
+        meta["fallback_warning"] = fallback_warning
+    return txt, segments, meta
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # 字幕格式化
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -429,6 +800,26 @@ def body_to_srt(body: list[dict]) -> tuple[str, str]:
         srt_lines.append(content)
         srt_lines.append("")
         txt_lines.append(content)
+    return "\n".join(srt_lines), "\n".join(txt_lines)
+
+
+def segments_to_srt(segments: list[dict]) -> tuple[str, str]:
+    """带真实时间戳的分段列表 → SRT + 纯文本。"""
+    srt_lines = []
+    txt_lines = []
+    idx = 0
+    for seg in segments:
+        text = (seg.get("text", "") or "").strip()
+        if not text:
+            continue
+        start = max(0.0, float(seg.get("start", 0.0)))
+        end = max(start, float(seg.get("end", start)))
+        idx += 1
+        srt_lines.append(str(idx))
+        srt_lines.append(f"{fmt_srt_time(start)} --> {fmt_srt_time(end)}")
+        srt_lines.append(text)
+        srt_lines.append("")
+        txt_lines.append(text)
     return "\n".join(srt_lines), "\n".join(txt_lines)
 
 
@@ -497,7 +888,13 @@ def extract_subtitle(
     output_dir: str = "./output",
     page: int | str = 1,
     asr_key: str = "",
-    asr_model: str = SILICONFLOW_ASR_MODEL,
+    asr_model: str = "",
+    asr_provider: str = DEFAULT_ASR_PROVIDER,
+    asr_device: str = LOCAL_ASR_DEFAULT_DEVICE,
+    asr_compute_type: str = LOCAL_ASR_DEFAULT_COMPUTE_TYPE,
+    asr_language: str = LOCAL_ASR_DEFAULT_LANGUAGE,
+    asr_model_dir: str | None = None,
+    asr_vad_filter: bool = True,
     proxy: str | None = None,
     use_ytdlp: bool = False,
     ssl_verify: bool = True,
@@ -512,18 +909,26 @@ def extract_subtitle(
         bvid: BV 号
         output_dir: 输出根目录
         page: 分P页码（1-based），或 "all" 提取所有分P
-        asr_key: 硅基流动 API Key（无字幕时 ASR 需要）
-        asr_model: ASR 模型名
+        asr_key: 硅基流动 API Key（云端 ASR 需要）
+        asr_model: ASR 模型名（留空时按引擎取默认模型）
+        asr_provider: ASR 引擎（"auto" | "siliconflow" | "faster-whisper"）
+        asr_device: 本地 ASR 设备（"auto" | "cpu" | "cuda"）
+        asr_compute_type: 本地 ASR 计算精度（如 "default" / "int8" / "float16"）
+        asr_language: 本地 ASR 语言（"auto" 自动检测，或 "zh" / "en" / "ja" 等）
+        asr_model_dir: 本地 ASR 模型缓存目录（留空用 Hugging Face 默认缓存）
+        asr_vad_filter: 本地 ASR 是否启用 Silero VAD 过滤静音段
         proxy: HTTP 代理地址（所有下载与 API 请求均生效，不再仅限 yt-dlp）
         use_ytdlp: 强制使用 yt-dlp 下载音频
         ssl_verify: 是否验证 SSL 证书
         cache: 缓存实例
     """
     # ── 1. 获取视频信息 ──
+    run_t0 = time.perf_counter()
     print(f"[1/5] 获取视频信息...")
     info = fetch_video_info(bvid, ssl_verify=ssl_verify, proxy=proxy)
+    info_elapsed = time.perf_counter() - run_t0
     print(f"  标题: {info['title'][:60]}")
-    print(f"  UP主: {info['author']}  |  分P数: {len(info['pages'])}")
+    print(f"  UP主: {info['author']}  |  分P数: {len(info['pages'])}  |  耗时: {fmt_elapsed(info_elapsed)}")
 
     # 确定要处理的页码
     if page == "all":
@@ -550,56 +955,100 @@ def extract_subtitle(
                 continue
 
         # ── 2. 检测字幕 ──
+        page_t0 = time.perf_counter()
+        timing: dict[str, float] = {}
         print(f"[2/5] 检测字幕...")
         subs = fetch_subtitle_list(bvid, cid, ssl_verify=ssl_verify, proxy=proxy)
         target = find_best_subtitle(subs)
 
+        extra_meta: dict = {}
         if target and target.get("subtitle_url"):
             # 有字幕 → 直接提取
             lang = target.get("lan_doc", target.get("lan", "未知"))
             print(f"  发现字幕 ({lang})，直接提取")
             sub_url = target["subtitle_url"]
+            sub_t0 = time.perf_counter()
             txt, body = download_subtitle_json(sub_url, ssl_verify=ssl_verify)
             srt, _ = body_to_srt(body)
+            timing["subtitle_seconds"] = round(time.perf_counter() - sub_t0, 2)
             source = "bilibili_subtitle"
+            timestamp_mode = "exact"
         else:
-            # 无字幕 → 下载音频 → ASR
+            # 无字幕 → 先校验 ASR 可用性，再下载音频避免白下
+            provider = resolve_asr_provider(asr_provider, asr_key)
+            resolved_model = (asr_model or "").strip() or default_asr_model_for_provider(provider)
+            if provider == "siliconflow" and not (asr_key or "").strip():
+                raise RuntimeError(
+                    "已选择硅基流动 ASR，但未提供 API Key。请设置环境变量 "
+                    "SILICONFLOW_API_KEY 或传参 --asr-key"
+                )
+            if provider == "faster-whisper" and not check_faster_whisper():
+                raise RuntimeError(
+                    "未安装 faster-whisper，请先执行: pip install faster-whisper"
+                )
+
             print(f"  无可用字幕，下载音频...")
             audio_path = os.path.join(output_dir, ".temp", f"{bvid}_p{page_num}.m4a")
             os.makedirs(os.path.dirname(audio_path), exist_ok=True)
-
-            # ── 3. 下载音频 ──
-            print(f"[3/5] 下载音频（{'yt-dlp' if use_ytdlp else '直链'}）...")
-            if use_ytdlp:
-                download_audio_ytdlp(bvid, audio_path, proxy)
-            else:
-                audio_info = fetch_audio_url(bvid, cid, ssl_verify=ssl_verify, proxy=proxy)
-                if not audio_info:
-                    raise RuntimeError("无法获取 DASH 音频流，请尝试 --use-yt-dlp")
-                download_audio_direct(audio_info["url"], audio_path, ssl_verify=ssl_verify, proxy=proxy)
-            size_mb = os.path.getsize(audio_path) / 1024 / 1024
-            print(f"  完成: {size_mb:.1f}MB")
-
-            # ── 4. ASR 识别 ──
-            print(f"[4/5] ASR 语音转文字 ({asr_model})...")
-            if not asr_key:
-                raise RuntimeError(
-                    "无字幕，需要 ASR 转写。请设置环境变量 SILICONFLOW_API_KEY "
-                    "或传参 --asr-key"
-                )
-            txt, raw_result = transcribe_siliconflow(audio_path, asr_key, asr_model,
-                                                      proxy=proxy, ssl_verify=ssl_verify)
-            srt, _ = asr_text_to_srt(txt)
-            print(f"  识别文本: {txt[:100]}...")
-            source = "asr_siliconflow"
-
-            # 清理临时音频
             try:
-                os.remove(audio_path)
-            except OSError:
-                pass
+                # ── 3. 下载音频 ──
+                print(f"[3/5] 下载音频（{'yt-dlp' if use_ytdlp else '直链'}）...")
+                dl_t0 = time.perf_counter()
+                if use_ytdlp:
+                    download_audio_ytdlp(bvid, audio_path, proxy)
+                else:
+                    audio_info = fetch_audio_url(bvid, cid, ssl_verify=ssl_verify, proxy=proxy)
+                    if not audio_info:
+                        raise RuntimeError("无法获取 DASH 音频流，请尝试 --use-yt-dlp")
+                    download_audio_direct(audio_info["url"], audio_path, ssl_verify=ssl_verify, proxy=proxy)
+                dl_elapsed = time.perf_counter() - dl_t0
+                timing["download_seconds"] = round(dl_elapsed, 2)
+                size_mb = os.path.getsize(audio_path) / 1024 / 1024
+                print(f"  完成: {size_mb:.1f}MB ({fmt_elapsed(dl_elapsed)})")
+
+                # ── 4. ASR 识别 ──
+                print(f"[4/5] ASR 语音转文字 ({provider}: {resolved_model})...")
+                asr_t0 = time.perf_counter()
+                if provider == "faster-whisper":
+                    txt, segments, whisper_meta = transcribe_faster_whisper(
+                        audio_path,
+                        model_name=resolved_model,
+                        device=asr_device,
+                        compute_type=asr_compute_type,
+                        language=asr_language,
+                        model_dir=asr_model_dir,
+                        vad_filter=asr_vad_filter,
+                    )
+                    srt, _ = segments_to_srt(segments)
+                    source = "asr_faster_whisper"
+                    timestamp_mode = "exact"
+                    extra_meta = {
+                        "asr_model": resolved_model,
+                        "asr_language": whisper_meta.get("language"),
+                    }
+                else:
+                    txt, raw_result = transcribe_siliconflow(
+                        audio_path, asr_key, resolved_model,
+                        proxy=proxy, ssl_verify=ssl_verify,
+                    )
+                    srt, _ = asr_text_to_srt(txt)
+                    source = "asr_siliconflow"
+                    timestamp_mode = "estimated"
+                    extra_meta = {"asr_model": resolved_model}
+                asr_elapsed = time.perf_counter() - asr_t0
+                timing["asr_seconds"] = round(asr_elapsed, 2)
+                print(f"  识别完成 ({fmt_elapsed(asr_elapsed)})，文本: {txt[:100]}...")
+            finally:
+                # 清理临时音频
+                try:
+                    if os.path.exists(audio_path):
+                        os.remove(audio_path)
+                except OSError:
+                    pass
 
         # ── 5. 保存 ──
+        page_elapsed = round(time.perf_counter() - page_t0, 2)
+        timing["total_seconds"] = page_elapsed
         print(f"[5/5] 保存字幕...")
         metadata = {
             "bvid": bvid,
@@ -611,7 +1060,11 @@ def extract_subtitle(
             "cid": cid,
             "duration": p.get("duration", 0),
             "source": source,
+            "timestamp_mode": timestamp_mode,
+            "elapsed_seconds": page_elapsed,
+            "timing": timing,
             "extractor_version": __version__,
+            **extra_meta,
         }
         out = save_output(output_dir, bvid, part_title, page_num, srt, txt, metadata)
         # 将 save_output 返回的真实路径写入 metadata，
@@ -620,10 +1073,11 @@ def extract_subtitle(
         if cache:
             cache.set(bvid, cid, dict(metadata))
         results.append((metadata, p))
-        print(f"  ✓ 保存到: {out}")
+        print(f"  ✓ 保存到: {out} (耗时 {fmt_elapsed(page_elapsed)})")
 
+    run_elapsed = time.perf_counter() - run_t0
     print(f"\n{'='*50}")
-    print(f"完成! 共处理 {len(results)} 个分P")
+    print(f"完成! 共处理 {len(results)} 个分P，总耗时 {fmt_elapsed(run_elapsed)}")
     for meta, _ in results:
         print(f"  {meta['output_dir']}")
     return output_dir
@@ -645,11 +1099,13 @@ def main():
   %(prog)s BV1xxXXxxXx --page 2
   %(prog)s BV1xxXXxxXx --page all
   %(prog)s BV1xxXXxxXx --output-dir ./我的字幕
+  %(prog)s BV1xxXXxxXx --asr-provider faster-whisper --asr-model small
   %(prog)s BV1xxXXxxXx --use-yt-dlp --proxy http://127.0.0.1:7890
 
 环境变量:
-  SILICONFLOW_API_KEY    硅基流动 API 密钥（ASR 需要）
-  BILI_PROXY             HTTP 代理地址（yt-dlp 模式）
+  SILICONFLOW_API_KEY    硅基流动 API 密钥（云端 ASR 需要）
+  BILI_ASR_MODEL_DIR     本地 faster-whisper 模型缓存目录（可选）
+  BILI_PROXY             HTTP 代理地址
         """,
     )
     parser.add_argument("bvid", help="B站视频 BV 号或包含 BV 号的 URL")
@@ -657,10 +1113,24 @@ def main():
                         help="输出目录 (默认: ./output)")
     parser.add_argument("-p", "--page", default="1",
                         help="分P页码 (默认: 1, 可用 'all' 提取全部分P)")
+    parser.add_argument("--asr-provider", choices=ASR_PROVIDERS, default=DEFAULT_ASR_PROVIDER,
+                        help="ASR 引擎: auto（有 Key 走硅基流动，否则本地 faster-whisper）/ "
+                             "siliconflow / faster-whisper (默认: auto)")
     parser.add_argument("--asr-key", default=os.environ.get("SILICONFLOW_API_KEY", ""),
                         help="硅基流动 API 密钥 (默认取环境变量 SILICONFLOW_API_KEY)")
-    parser.add_argument("--asr-model", default=SILICONFLOW_ASR_MODEL,
-                        help=f"ASR 模型 (默认: {SILICONFLOW_ASR_MODEL})")
+    parser.add_argument("--asr-model", default="",
+                        help=f"ASR 模型 (留空按引擎默认: siliconflow={SILICONFLOW_ASR_MODEL}, "
+                             f"faster-whisper={LOCAL_ASR_DEFAULT_MODEL})")
+    parser.add_argument("--asr-device", default=LOCAL_ASR_DEFAULT_DEVICE,
+                        help="本地 ASR 设备: auto / cpu / cuda (默认: auto)")
+    parser.add_argument("--asr-compute-type", default=LOCAL_ASR_DEFAULT_COMPUTE_TYPE,
+                        help="本地 ASR 计算精度: default / int8 / float16 / int8_float16 / float32 (默认: default)")
+    parser.add_argument("--asr-language", default=LOCAL_ASR_DEFAULT_LANGUAGE,
+                        help="本地 ASR 语言代码: auto / zh-hans（简体中文）/ zh-hant（繁体中文）/ zh / en / ja / ko / yue (默认: auto)")
+    parser.add_argument("--asr-model-dir", default=os.environ.get("BILI_ASR_MODEL_DIR", ""),
+                        help="本地 ASR 模型缓存目录 (默认取环境变量 BILI_ASR_MODEL_DIR 或 HF 默认缓存)")
+    parser.add_argument("--no-asr-vad", action="store_true",
+                        help="关闭本地 ASR 的 Silero VAD 静音过滤（默认开启）")
     parser.add_argument("--use-yt-dlp", action="store_true",
                         help="强制用 yt-dlp 下载音频（需单独安装 yt-dlp）")
     parser.add_argument("--proxy", default=os.environ.get("BILI_PROXY", ""),
@@ -711,6 +1181,12 @@ def main():
             page=args.page if args.page == "all" else int(args.page),
             asr_key=args.asr_key,
             asr_model=args.asr_model,
+            asr_provider=args.asr_provider,
+            asr_device=args.asr_device,
+            asr_compute_type=args.asr_compute_type,
+            asr_language=args.asr_language,
+            asr_model_dir=args.asr_model_dir or None,
+            asr_vad_filter=not args.no_asr_vad,
             proxy=proxy,
             use_ytdlp=args.use_yt_dlp,
             ssl_verify=ssl_verify,

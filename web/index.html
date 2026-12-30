@@ -28,6 +28,7 @@
       </div>
       <div class="status-group">
         <span class="status-pill status-neutral" id="envStdlibPill">零依赖内核</span>
+        <button type="button" class="status-pill status-pill-btn status-neutral" id="localAsrPill" title="点击查看或安装本地 ASR（faster-whisper）">检测本地 ASR…</button>
         <span class="status-pill status-neutral" id="ytdlpPill">检测 yt-dlp…</span>
       </div>
     </header>
@@ -150,14 +151,61 @@
             <span class="badge badge-neutral mono" id="videoBvidBadge"></span>
           </div>
           <div class="page-list" id="videoPageList"></div>
+          <div class="video-asr-tip hidden" id="videoNoSubAsrTip">
+            <span id="videoNoSubAsrTipText">检测到无字幕分P，安装本地 faster-whisper 后即可免 Key 提取（真实时间戳）。</span>
+            <button type="button" class="btn btn-primary btn-sm" id="btnQuickInstallLocalAsr">一键安装本地 ASR</button>
+          </div>
         </div>
 
         <!-- 高级选项 -->
         <details class="advanced-box" id="advancedBox">
           <summary>高级选项（无字幕 ASR、代理、缓存、下载方式）</summary>
           <div class="advanced-grid">
-            <div class="field">
-              <label for="asrKeyInput">硅基流动 API Key（无字幕时必需）</label>
+            <div class="field field-wide local-asr-card" id="localAsrInstallCard">
+              <div class="local-asr-card-top">
+                <div class="local-asr-card-info">
+                  <div class="local-asr-card-title-row">
+                    <strong>本地 ASR（faster-whisper）</strong>
+                    <span class="badge badge-neutral" id="localAsrStateBadge">检测中…</span>
+                  </div>
+                  <p class="local-asr-card-desc" id="localAsrStateDesc">
+                    内置 PyAV，可直接解码 .m4a，无需单独安装 ffmpeg；首次转写时自动下载模型。
+                  </p>
+                  <div class="local-asr-env-meta hidden" id="localAsrEnvMeta"></div>
+                </div>
+                <div class="local-asr-card-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btnInstallLocalAsr">一键安装 faster-whisper</button>
+                  <button type="button" class="btn btn-danger-ghost btn-sm hidden" id="btnUninstallLocalAsr">卸载</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshLocalAsr">重新检测</button>
+                </div>
+              </div>
+              <pre class="local-asr-log hidden" id="localAsrInstallLog"></pre>
+            </div>
+
+            <div class="field" id="asrProviderField">
+              <label for="asrProviderSelect">ASR 引擎（无字幕时使用）</label>
+              <select id="asrProviderSelect" class="select">
+                <option value="auto">自动（有 Key 走硅基流动，否则本地 faster-whisper）</option>
+                <option value="faster-whisper">本地 faster-whisper（免 Key，真实时间戳）</option>
+                <option value="siliconflow">硅基流动 API（需 Key）</option>
+              </select>
+              <div class="field-subhint" id="asrProviderHint">本地模式需可选安装：pip install faster-whisper</div>
+            </div>
+
+            <div class="field" id="asrModelField">
+              <label for="asrModelInput">云端 ASR 模型</label>
+              <input
+                type="text"
+                id="asrModelInput"
+                class="input mono-input"
+                placeholder="留空按引擎自动选择默认模型"
+                spellcheck="false"
+              >
+              <div class="field-subhint" id="asrModelHint"></div>
+            </div>
+
+            <div class="field" id="asrKeyField">
+              <label for="asrKeyInput">硅基流动 API Key（云端 ASR 时必需）</label>
               <div class="password-wrap">
                 <input
                   type="password"
@@ -173,11 +221,6 @@
             </div>
 
             <div class="field">
-              <label for="asrModelInput">ASR 模型</label>
-              <input type="text" id="asrModelInput" class="input mono-input" spellcheck="false">
-            </div>
-
-            <div class="field">
               <label for="proxyInput">HTTP 代理（可选）</label>
               <input
                 type="text"
@@ -189,7 +232,58 @@
               <div class="field-subhint" id="proxyEnvHint"></div>
             </div>
 
-            <div class="field checkboxes-field">
+            <div class="field field-wide local-asr-options" id="localAsrOptions">
+              <div class="field">
+                <label for="asrLocalModelSelect">本地 ASR 模型</label>
+                <select id="asrLocalModelSelect" class="select">
+                  <option value="tiny">tiny（最快 · 约 75MB）</option>
+                  <option value="base">base（很快 · 约 145MB）</option>
+                  <option value="small" selected>small（均衡推荐 · 约 465MB）</option>
+                  <option value="medium">medium（较高精度 · 约 1.5GB）</option>
+                  <option value="large-v3-turbo">large-v3-turbo（高精度较快 · 约 1.6GB）</option>
+                  <option value="large-v3">large-v3（最高精度 · 约 3.1GB）</option>
+                </select>
+                <div class="field-subhint" id="asrLocalModelHint"></div>
+              </div>
+              <div class="field">
+                <label for="asrDeviceSelect">本地设备</label>
+                <select id="asrDeviceSelect" class="select">
+                  <option value="auto">auto（自动）</option>
+                  <option value="cpu">cpu</option>
+                  <option value="cuda">cuda（NVIDIA 显卡）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="asrComputeTypeSelect">计算精度</label>
+                <select id="asrComputeTypeSelect" class="select">
+                  <option value="default">default（自动）</option>
+                  <option value="int8">int8（CPU 推荐）</option>
+                  <option value="float16">float16（GPU 推荐）</option>
+                  <option value="int8_float16">int8_float16</option>
+                  <option value="float32">float32</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="asrLanguageSelect">识别语言</label>
+                <select id="asrLanguageSelect" class="select">
+                  <option value="auto">auto（自动检测）</option>
+                  <option value="zh-hans">zh-hans（简体中文 · 推荐）</option>
+                  <option value="zh-hant">zh-hant（繁体中文）</option>
+                  <option value="zh">zh（中文 · 模型默认）</option>
+                  <option value="en">en（英语）</option>
+                  <option value="ja">ja（日语）</option>
+                  <option value="ko">ko（韩语）</option>
+                  <option value="yue">yue（粤语）</option>
+                </select>
+                <div class="field-subhint">中文视频若输出繁体，请选择 zh-hans（简体中文）</div>
+              </div>
+              <label class="checkbox-label">
+                <input type="checkbox" id="asrVadInput" checked>
+                <span>启用 Silero VAD 过滤静音段（减少长视频复读幻觉）</span>
+              </label>
+            </div>
+
+            <div class="field field-wide checkboxes-field">
               <label class="checkbox-label">
                 <input type="checkbox" id="useCacheInput" checked>
                 <span>启用 24h 本地缓存</span>
