@@ -572,6 +572,175 @@ class TestSslContext(unittest.TestCase):
         self.assertIs(be.build_ssl_context(True), be.build_ssl_context(True))
 
 
+class TestUgcSeason(unittest.TestCase):
+    def _sample_raw_season(self):
+        return {
+            "id": 987654,
+            "title": "Python: 入门到实战...",
+            "mid": 42,
+            "intro": "系列合集",
+            "sections": [
+                {
+                    "id": 10,
+                    "title": "正片",
+                    "type": 1,
+                    "episodes": [
+                        {
+                            "bvid": "BV1aa411c7m1",
+                            "aid": 1,
+                            "cid": 101,
+                            "title": "第一集",
+                            "arc": {"videos": 1, "durations": 120},
+                            "page": {"duration": 120},
+                        },
+                        {
+                            "bvid": "BV1bb411c7m2",
+                            "aid": 2,
+                            "cid": 102,
+                            "title": "第二集（多P）",
+                            "arc": {"videos": 3, "durations": 300},
+                            "page": {"duration": 100},
+                        },
+                        {
+                            "bvid": "invalid-bv",
+                            "aid": 999,
+                            "cid": 999,
+                            "title": "脏数据应跳过",
+                        },
+                    ],
+                },
+                {
+                    "id": 20,
+                    "title": "番外",
+                    "type": 2,
+                    "episodes": [
+                        {
+                            "bvid": "BV1cc411c7m3",
+                            "aid": 3,
+                            "cid": 103,
+                            "title": "花絮",
+                            "arc": {"videos": 1, "durations": 60},
+                        }
+                    ],
+                },
+            ],
+        }
+
+    def test_parse_ugc_season_handles_empty_and_valid(self):
+        self.assertIsNone(be.parse_ugc_season(None))
+        self.assertIsNone(be.parse_ugc_season({}))
+        self.assertIsNone(be.parse_ugc_season({"id": 1, "sections": []}))
+
+        season = be.parse_ugc_season(self._sample_raw_season())
+        self.assertEqual(season["id"], 987654)
+        self.assertEqual(season["episode_count"], 3)
+        self.assertEqual(len(season["sections"]), 2)
+        self.assertEqual([e["index"] for e in season["episodes"]], [1, 2, 3])
+        self.assertFalse(season["episodes"][0]["is_multi_page"])
+        self.assertTrue(season["episodes"][1]["is_multi_page"])
+        self.assertEqual(season["episodes"][1]["videos"], 3)
+        self.assertEqual(season["episodes"][2]["section_title"], "番外")
+        self.assertEqual(season["episodes"][2]["duration"], 60)
+
+    def test_parse_episode_selection(self):
+        self.assertEqual(be.parse_episode_selection("all", 4), [1, 2, 3, 4])
+        self.assertEqual(be.parse_episode_selection("1-2, 4，2", 5), [1, 2, 4])
+        for bad in ("0", "6", "3-2", "abc", "1-x", ","):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    be.parse_episode_selection(bad, 5)
+
+    def test_season_folder_name_sanitizes_windows_trailing_dots(self):
+        name = be.season_folder_name("Python: 入门... ", 987654)
+        self.assertEqual(name, "Python_ 入门_season987654")
+        self.assertEqual(be.season_folder_name("...", 7), "合集_season7")
+
+    def test_extract_season_requires_ugc_season(self):
+        no_season = {
+            "bvid": "BV1aa411c7m1",
+            "aid": 1,
+            "title": "单视频",
+            "author": "UP",
+            "duration": 10,
+            "pages": [{"page": 1, "cid": 101, "part": "P1", "duration": 10}],
+            "season": None,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(be, "fetch_video_info", return_value=no_season):
+                with self.assertRaises(ValueError):
+                    be.extract_season("BV1aa411c7m1", output_dir=tmp)
+
+    def test_extract_season_isolates_failure_and_writes_manifest(self):
+        parsed_season = be.parse_ugc_season(self._sample_raw_season())
+        info_map = {
+            "BV1aa411c7m1": {
+                "bvid": "BV1aa411c7m1",
+                "aid": 1,
+                "title": "第一集",
+                "author": "UP",
+                "duration": 120,
+                "pages": [{"page": 1, "cid": 101, "part": "正片1", "duration": 120}],
+                "season": parsed_season,
+            },
+            "BV1cc411c7m3": {
+                "bvid": "BV1cc411c7m3",
+                "aid": 3,
+                "title": "花絮",
+                "author": "UP",
+                "duration": 60,
+                "pages": [{"page": 1, "cid": 103, "part": "花絮1", "duration": 60}],
+                "season": parsed_season,
+            },
+        }
+        fetched_bvids = []
+
+        def fake_fetch_info(bvid, ssl_verify=True, proxy=None):
+            fetched_bvids.append(bvid)
+            if bvid == "BV1bb411c7m2":
+                raise RuntimeError("稿件已失效")
+            return info_map[bvid]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = be.Cache(os.path.join(tmp, ".cache"))
+            with (
+                mock.patch.object(be, "fetch_video_info", side_effect=fake_fetch_info),
+                mock.patch.object(
+                    be,
+                    "fetch_subtitle_list",
+                    return_value=[{"lan": "ai-zh", "lan_doc": "中文（自动生成）", "subtitle_url": "//example.com/s.json"}],
+                ),
+                mock.patch.object(
+                    be,
+                    "download_subtitle_json",
+                    return_value=("测试字幕", [{"from": 0.0, "to": 1.0, "content": "测试字幕"}]),
+                ),
+            ):
+                manifest = be.extract_season(
+                    "BV1aa411c7m1",
+                    output_dir=tmp,
+                    episodes="all",
+                    cache=cache,
+                    request_delay=0.0,
+                )
+
+            # 种子视频只应请求一次 fetch_video_info
+            self.assertEqual(fetched_bvids.count("BV1aa411c7m1"), 1)
+            self.assertEqual(manifest["succeeded"], 2)
+            self.assertEqual(manifest["cached"], 0)
+            self.assertEqual(manifest["failed"], 1)
+            self.assertEqual([e["status"] for e in manifest["episodes"]], ["ok", "failed", "ok"])
+
+            sdir = os.path.join(tmp, be.season_folder_name(parsed_season["title"], parsed_season["id"]))
+            self.assertTrue(os.path.isfile(os.path.join(sdir, "season_manifest.json")))
+            self.assertTrue(os.path.isdir(os.path.join(sdir, "01_BV1aa411c7m1_p1_正片1")))
+            self.assertTrue(os.path.isdir(os.path.join(sdir, "03_BV1cc411c7m3_p1_花絮1")))
+
+            with open(os.path.join(sdir, "01_BV1aa411c7m1_p1_正片1", "metadata.json"), "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            self.assertEqual(meta["season"]["id"], 987654)
+            self.assertEqual(meta["season"]["index"], 1)
+
+
 class TestCliContract(unittest.TestCase):
     def test_version_constant_is_semver(self):
         parts = be.__version__.split(".")

@@ -34,6 +34,12 @@
     localAsrState: "idle",
     localAsrPollTimer: null,
     localAsrInstallingStarted: false,
+    seasonSelected: new Set(),
+    seasonSection: "",
+    seasonJobId: "",
+    seasonJobRunning: false,
+    seasonPollTimer: null,
+    seasonEpisodeStatuses: {},
   };
 
   const $ = (id) => document.getElementById(id);
@@ -76,6 +82,21 @@
     videoNoSubAsrTip: $("videoNoSubAsrTip"),
     videoNoSubAsrTipText: $("videoNoSubAsrTipText"),
     btnQuickInstallLocalAsr: $("btnQuickInstallLocalAsr"),
+    seasonPanel: $("seasonPanel"),
+    seasonTitle: $("seasonTitle"),
+    seasonMetaLine: $("seasonMetaLine"),
+    seasonSectionSelect: $("seasonSectionSelect"),
+    btnSeasonSelectAll: $("btnSeasonSelectAll"),
+    btnSeasonSelectNone: $("btnSeasonSelectNone"),
+    btnSeasonSelectInvert: $("btnSeasonSelectInvert"),
+    seasonPageModeSelect: $("seasonPageModeSelect"),
+    btnExtractSeason: $("btnExtractSeason"),
+    seasonEpisodeList: $("seasonEpisodeList"),
+    seasonProgressPanel: $("seasonProgressPanel"),
+    seasonProgressText: $("seasonProgressText"),
+    seasonProgressStats: $("seasonProgressStats"),
+    seasonProgressBar: $("seasonProgressBar"),
+    seasonProgressFill: $("seasonProgressFill"),
     advancedBox: $("advancedBox"),
     localAsrInstallCard: $("localAsrInstallCard"),
     localAsrStateBadge: $("localAsrStateBadge"),
@@ -483,6 +504,253 @@
 
     els.videoInfoPanel.classList.remove("hidden");
     updateVideoNoSubAsrTip();
+
+    // 初始化合集面板
+    state.seasonSection = "";
+    state.seasonEpisodeStatuses = {};
+    state.seasonSelected = new Set();
+    if (video.season && Array.isArray(video.season.episodes) && video.season.episodes.length > 0) {
+      for (const ep of video.season.episodes) {
+        state.seasonSelected.add(ep.index);
+      }
+    }
+    renderSeasonPanel();
+  }
+
+  function getVisibleSeasonEpisodes() {
+    const season = state.lastVideo && state.lastVideo.season;
+    if (!season || !Array.isArray(season.episodes)) return [];
+    if (!state.seasonSection) return season.episodes;
+    return season.episodes.filter((ep) => ep.section_title === state.seasonSection);
+  }
+
+  const SEASON_EP_STATUS_UI = {
+    pending: { text: "等待", cls: "badge-neutral" },
+    running: { text: "提取中…", cls: "badge-blue" },
+    ok: { text: "完成", cls: "badge-green" },
+    cached: { text: "缓存命中", cls: "badge-pink" },
+    failed: { text: "失败", cls: "badge-amber" },
+  };
+
+  function updateExtractSeasonBtn() {
+    const season = state.lastVideo && state.lastVideo.season;
+    const count = state.seasonSelected.size;
+    els.btnExtractSeason.textContent = count > 0 ? `提取所选合集 (${count})` : "提取所选合集";
+    els.btnExtractSeason.disabled = !season || count === 0 || state.seasonJobRunning;
+  }
+
+  function renderSeasonPanel() {
+    const season = state.lastVideo && state.lastVideo.season;
+    if (!season || !Array.isArray(season.episodes) || season.episodes.length === 0) {
+      els.seasonPanel.classList.add("hidden");
+      els.seasonEpisodeList.textContent = "";
+      return;
+    }
+
+    els.seasonPanel.classList.remove("hidden");
+    els.seasonTitle.textContent = season.title || `合集 ${season.id}`;
+    const secCount = Array.isArray(season.sections) ? season.sections.length : 1;
+    els.seasonMetaLine.textContent = `共 ${season.episode_count} 个视频${secCount > 1 ? ` · ${secCount} 个分栏` : ""} · 勾选后将按集归档并生成清单（单集失败不影响其余）`;
+
+    if (secCount > 1) {
+      els.seasonSectionSelect.classList.remove("hidden");
+      els.seasonSectionSelect.textContent = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = `全部分栏 (${season.episode_count})`;
+      els.seasonSectionSelect.appendChild(allOpt);
+      for (const sec of season.sections) {
+        const opt = document.createElement("option");
+        opt.value = sec.title;
+        opt.textContent = `${sec.title} (${sec.episode_count})`;
+        els.seasonSectionSelect.appendChild(opt);
+      }
+      els.seasonSectionSelect.value = state.seasonSection;
+    } else {
+      els.seasonSectionSelect.classList.add("hidden");
+    }
+
+    const visible = getVisibleSeasonEpisodes();
+    els.seasonEpisodeList.textContent = "";
+    for (const ep of visible) {
+      const label = document.createElement("label");
+      label.className = "season-ep-item";
+
+      const left = document.createElement("span");
+      left.className = "season-ep-left";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = state.seasonSelected.has(ep.index);
+      cb.disabled = state.seasonJobRunning;
+      cb.addEventListener("change", () => {
+        if (cb.checked) {
+          state.seasonSelected.add(ep.index);
+        } else {
+          state.seasonSelected.delete(ep.index);
+        }
+        updateExtractSeasonBtn();
+      });
+      left.appendChild(cb);
+
+      const idxSpan = document.createElement("span");
+      idxSpan.className = "season-ep-index";
+      idxSpan.textContent = `#${ep.index}`;
+      left.appendChild(idxSpan);
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "season-ep-title";
+      titleSpan.textContent = ep.title || ep.bvid;
+      left.appendChild(titleSpan);
+
+      const right = document.createElement("span");
+      right.className = "season-ep-right";
+
+      if (secCount > 1) {
+        const secBadge = document.createElement("span");
+        secBadge.className = "badge badge-neutral";
+        secBadge.textContent = ep.section_title;
+        right.appendChild(secBadge);
+      }
+      if (ep.is_multi_page) {
+        const mpBadge = document.createElement("span");
+        mpBadge.className = "badge badge-blue";
+        mpBadge.textContent = `${ep.videos}P`;
+        right.appendChild(mpBadge);
+      }
+
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "season-ep-meta";
+      metaSpan.textContent = `${formatDuration(ep.duration)} · ${ep.bvid}`;
+      right.appendChild(metaSpan);
+
+      const stInfo = state.seasonEpisodeStatuses[ep.index];
+      if (stInfo && SEASON_EP_STATUS_UI[stInfo.status]) {
+        const ui = SEASON_EP_STATUS_UI[stInfo.status];
+        const stBadge = document.createElement("span");
+        stBadge.className = `badge ${ui.cls}`;
+        stBadge.textContent = ui.text;
+        if (stInfo.error) stBadge.title = stInfo.error;
+        right.appendChild(stBadge);
+      }
+
+      label.appendChild(left);
+      label.appendChild(right);
+      els.seasonEpisodeList.appendChild(label);
+    }
+
+    updateExtractSeasonBtn();
+  }
+
+  function stopSeasonPolling() {
+    if (state.seasonPollTimer) {
+      clearTimeout(state.seasonPollTimer);
+      state.seasonPollTimer = null;
+    }
+  }
+
+  function setBusyExtractControls(busy) {
+    state.seasonJobRunning = busy;
+    els.btnQueryInfo.disabled = busy;
+    els.btnExtractSub.disabled = busy;
+    els.btnSeasonSelectAll.disabled = busy;
+    els.btnSeasonSelectNone.disabled = busy;
+    els.btnSeasonSelectInvert.disabled = busy;
+    els.seasonSectionSelect.disabled = busy;
+    els.seasonPageModeSelect.disabled = busy;
+    updateExtractSeasonBtn();
+  }
+
+  function applySeasonJobSnapshot(snap) {
+    const total = Number(snap.total) || 0;
+    const completed = Number(snap.completed) || 0;
+    const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+
+    els.seasonProgressPanel.classList.remove("hidden");
+    els.seasonProgressFill.style.width = `${pct}%`;
+    els.seasonProgressBar.setAttribute("aria-valuenow", String(pct));
+    els.seasonProgressStats.textContent =
+      `${completed}/${total} · 成功 ${snap.succeeded || 0} · 缓存 ${snap.cached || 0} · 失败 ${snap.failed || 0}`;
+
+    if (snap.state === "running") {
+      const curText = snap.current_bvid
+        ? `正在提取 #${snap.current_index} ${snap.current_bvid} · ${(snap.current_title || "").slice(0, 26)}`
+        : "正在准备合集任务…";
+      els.seasonProgressText.textContent = curText;
+    } else if (snap.state === "completed") {
+      const elapsedTip =
+        typeof snap.elapsed_seconds === "number" && Number.isFinite(snap.elapsed_seconds)
+          ? `（耗时 ${formatElapsed(snap.elapsed_seconds)}）`
+          : "";
+      els.seasonProgressText.textContent = `合集提取完成${elapsedTip}`;
+    } else {
+      els.seasonProgressText.textContent = `合集任务异常：${snap.error || "未知错误"}`;
+    }
+
+    if (Array.isArray(snap.episodes)) {
+      const statusMap = {};
+      for (const ep of snap.episodes) {
+        statusMap[ep.index] = { status: ep.status, error: ep.error || "" };
+      }
+      state.seasonEpisodeStatuses = statusMap;
+      if (state.lastVideo && state.lastVideo.season && state.lastVideo.season.id === snap.season_id) {
+        renderSeasonPanel();
+      }
+    }
+
+    if (Array.isArray(snap.logs) && snap.logs.length > 0) {
+      els.logContent.textContent = snap.logs.join("\n");
+      els.logPanel.classList.remove("hidden");
+      els.logContent.scrollTop = els.logContent.scrollHeight;
+    }
+  }
+
+  function scheduleSeasonPoll(jobId) {
+    stopSeasonPolling();
+    state.seasonPollTimer = setTimeout(async () => {
+      await pollSeasonStatus(jobId);
+    }, 1000);
+  }
+
+  async function pollSeasonStatus(jobId) {
+    try {
+      const params = new URLSearchParams({ job_id: jobId });
+      const snap = await apiJson(`/api/season/status?${params.toString()}`);
+      applySeasonJobSnapshot(snap);
+      if (snap.state === "running") {
+        scheduleSeasonPoll(jobId);
+        return;
+      }
+      stopSeasonPolling();
+      setBusyExtractControls(false);
+      renderSeasonPanel();
+
+      if (snap.state === "completed") {
+        const elapsedTip =
+          typeof snap.elapsed_seconds === "number" && Number.isFinite(snap.elapsed_seconds)
+            ? `，总耗时 ${formatElapsed(snap.elapsed_seconds)}`
+            : "";
+        const fbType = snap.failed > 0 && snap.succeeded === 0 && snap.cached === 0 ? "error" : "success";
+        setFeedback(
+          els.extractFeedback,
+          fbType,
+          `合集提取完成：成功 ${snap.succeeded} · 缓存命中 ${snap.cached} · 失败 ${snap.failed}${elapsedTip}。`
+        );
+        if (Array.isArray(snap.results) && snap.results.length > 0) {
+          state.results = snap.results;
+          state.activeResultIdx = 0;
+          renderResultCard();
+        }
+        await loadHistory(false);
+      } else {
+        setFeedback(els.extractFeedback, "error", snap.error || "合集提取异常中断");
+      }
+    } catch (err) {
+      stopSeasonPolling();
+      setBusyExtractControls(false);
+      renderSeasonPanel();
+      setFeedback(els.extractFeedback, "error", `获取合集进度失败：${err.message}`);
+    }
   }
 
   function updateVideoNoSubAsrTip() {
@@ -543,6 +811,13 @@
     };
 
     addBadge(meta.bvid || "未知BV", "badge-blue mono");
+    if (meta.season && meta.season.index) {
+      const sBadge = document.createElement("span");
+      sBadge.className = "badge badge-pink";
+      sBadge.textContent = `合集 #${meta.season.index}`;
+      if (meta.season.title) sBadge.title = meta.season.title;
+      els.resultMetaBar.appendChild(sBadge);
+    }
     addBadge(`P${meta.page || 1}`, "badge-neutral");
     const srcText = SOURCE_LABELS[meta.source] || meta.source || "未知来源";
     addBadge(srcText, meta.source === "bilibili_subtitle" ? "badge-green" : "badge-amber");
@@ -581,7 +856,11 @@
         btn.type = "button";
         btn.className = idx === state.activeResultIdx ? "page-tab-btn active" : "page-tab-btn";
         const rMeta = r.metadata || {};
-        btn.textContent = `P${rMeta.page || idx + 1} · ${(rMeta.part || "").slice(0, 18)}`;
+        if (rMeta.season && rMeta.season.index) {
+          btn.textContent = `#${rMeta.season.index} ${rMeta.bvid || ""} P${rMeta.page || 1} · ${(rMeta.part || "").slice(0, 12)}`;
+        } else {
+          btn.textContent = `P${rMeta.page || idx + 1} · ${(rMeta.part || "").slice(0, 18)}`;
+        }
         btn.addEventListener("click", () => {
           state.activeResultIdx = idx;
           renderResultCard();
@@ -1050,6 +1329,14 @@
         bvBadge.textContent = it.bvid || "—";
         meta.appendChild(bvBadge);
 
+        if (it.season && it.season.index) {
+          const sBadge = document.createElement("span");
+          sBadge.className = "badge badge-pink";
+          sBadge.textContent = `合集 #${it.season.index}`;
+          if (it.season.title) sBadge.title = it.season.title;
+          meta.appendChild(sBadge);
+        }
+
         const pBadge = document.createElement("span");
         pBadge.className = "badge badge-neutral";
         pBadge.textContent = `P${it.page || 1}`;
@@ -1141,6 +1428,80 @@
     }
   }
 
+  function buildExtractOptionsPayload() {
+    return {
+      folder_token: state.folderToken,
+      asr_provider: els.asrProviderSelect.value,
+      asr_key: els.asrKeyInput.value.trim(),
+      asr_model: els.asrModelInput.value.trim(),
+      asr_local_model: els.asrLocalModelSelect.value,
+      asr_device: els.asrDeviceSelect.value,
+      asr_compute_type: els.asrComputeTypeSelect.value,
+      asr_language: els.asrLanguageSelect.value || "auto",
+      asr_vad_filter: els.asrVadInput.checked,
+      proxy: els.proxyInput.value.trim(),
+      use_ytdlp: els.useYtdlpInput.checked,
+      ssl_verify: !els.noSslVerifyInput.checked,
+      use_cache: els.useCacheInput.checked,
+    };
+  }
+
+  async function handleExtractSeason() {
+    const video = state.lastVideo;
+    if (!video || !video.season) {
+      setFeedback(els.extractFeedback, "error", "请先查询一个属于合集的视频。");
+      return;
+    }
+    if (!state.folderToken) {
+      setFeedback(els.extractFeedback, "error", "请先选择输出文件夹（必选）。");
+      updateFolderPickerUi(true);
+      els.btnPickFolder.focus();
+      return;
+    }
+    const episodes = [...state.seasonSelected].sort((a, b) => a - b);
+    if (episodes.length === 0) {
+      setFeedback(els.extractFeedback, "error", "请至少勾选 1 个合集视频。");
+      return;
+    }
+
+    setBusyExtractControls(true);
+    renderSeasonPanel();
+    setFeedback(els.extractFeedback, "info", `正在启动合集提取（共 ${episodes.length} 集）…`);
+    els.logPanel.classList.add("hidden");
+
+    try {
+      const resp = await fetch("/api/season/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          input: video.bvid,
+          episodes,
+          page_mode: els.seasonPageModeSelect.value || "1",
+          ...buildExtractOptionsPayload(),
+        }),
+      });
+      const data = await resp.json();
+      if (resp.status === 409 && data.job_id) {
+        state.seasonJobId = data.job_id;
+        applySeasonJobSnapshot(data);
+        showToast("已有合集任务正在运行，已同步进度");
+        scheduleSeasonPoll(data.job_id);
+        return;
+      }
+      if (!resp.ok || data.ok === false) {
+        throw new Error(data.error || `请求失败 (HTTP ${resp.status})`);
+      }
+      state.seasonJobId = data.job_id;
+      applySeasonJobSnapshot(data);
+      scheduleSeasonPoll(data.job_id);
+    } catch (err) {
+      handleTokenInvalidError(err.message);
+      setBusyExtractControls(false);
+      renderSeasonPanel();
+      setFeedback(els.extractFeedback, "error", err.message);
+    }
+  }
+
   async function handleExtractSubtitle() {
     const raw = els.targetInput.value.trim();
     if (!raw) {
@@ -1158,26 +1519,16 @@
 
     els.btnQueryInfo.disabled = true;
     els.btnExtractSub.disabled = true;
+    els.btnExtractSeason.disabled = true;
     setFeedback(els.extractFeedback, "info", "正在提取字幕，若需 ASR 转写可能需要数十秒，请稍候…");
+    els.seasonProgressPanel.classList.add("hidden");
     els.logPanel.classList.add("hidden");
 
     try {
       const payload = {
         input: raw,
         page: els.pageSelect.value,
-        folder_token: state.folderToken,
-        asr_provider: els.asrProviderSelect.value,
-        asr_key: els.asrKeyInput.value.trim(),
-        asr_model: els.asrModelInput.value.trim(),
-        asr_local_model: els.asrLocalModelSelect.value,
-        asr_device: els.asrDeviceSelect.value,
-        asr_compute_type: els.asrComputeTypeSelect.value,
-        asr_language: els.asrLanguageSelect.value || "auto",
-        asr_vad_filter: els.asrVadInput.checked,
-        proxy: els.proxyInput.value.trim(),
-        use_ytdlp: els.useYtdlpInput.checked,
-        ssl_verify: !els.noSslVerifyInput.checked,
-        use_cache: els.useCacheInput.checked,
+        ...buildExtractOptionsPayload(),
       };
       const data = await apiJson("/api/extract", {
         method: "POST",
@@ -1206,6 +1557,7 @@
     } finally {
       els.btnQueryInfo.disabled = false;
       els.btnExtractSub.disabled = false;
+      updateExtractSeasonBtn();
     }
   }
 
@@ -1279,6 +1631,34 @@
 
   els.btnQueryInfo.addEventListener("click", handleQueryVideoInfo);
   els.btnExtractSub.addEventListener("click", handleExtractSubtitle);
+
+  els.seasonSectionSelect.addEventListener("change", () => {
+    state.seasonSection = els.seasonSectionSelect.value;
+    renderSeasonPanel();
+  });
+  els.btnSeasonSelectAll.addEventListener("click", () => {
+    for (const ep of getVisibleSeasonEpisodes()) {
+      state.seasonSelected.add(ep.index);
+    }
+    renderSeasonPanel();
+  });
+  els.btnSeasonSelectNone.addEventListener("click", () => {
+    for (const ep of getVisibleSeasonEpisodes()) {
+      state.seasonSelected.delete(ep.index);
+    }
+    renderSeasonPanel();
+  });
+  els.btnSeasonSelectInvert.addEventListener("click", () => {
+    for (const ep of getVisibleSeasonEpisodes()) {
+      if (state.seasonSelected.has(ep.index)) {
+        state.seasonSelected.delete(ep.index);
+      } else {
+        state.seasonSelected.add(ep.index);
+      }
+    }
+    renderSeasonPanel();
+  });
+  els.btnExtractSeason.addEventListener("click", handleExtractSeason);
 
   els.localAsrPill.addEventListener("click", focusLocalAsrInstallCard);
   els.btnInstallLocalAsr.addEventListener("click", handleInstallLocalAsr);

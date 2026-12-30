@@ -161,6 +161,114 @@ def safe_filename(s: str, max_len: int = 50) -> str:
     return ILLEGAL_CHARS.sub("_", s)[:max_len]
 
 
+def season_folder_name(season_title: str, season_id: int | str) -> str:
+    """生成合集归档子目录名（末尾自动去除 Windows 非法空格与点）。"""
+    safe = safe_filename(season_title or "", max_len=40).strip(" .") or "合集"
+    return f"{safe}_season{season_id}"
+
+
+def parse_ugc_season(raw_season: dict | None) -> dict | None:
+    """解析 /x/web-interface/view 返回的 data.ugc_season 合集结构。"""
+    if not isinstance(raw_season, dict) or raw_season.get("id") is None:
+        return None
+    season_id = raw_season["id"]
+    sections: list[dict] = []
+    episodes: list[dict] = []
+    for sec in raw_season.get("sections") or []:
+        if not isinstance(sec, dict):
+            continue
+        sec_title = (sec.get("title") or "").strip() or "正片"
+        sec_id = sec.get("id")
+        sec_ep_count = 0
+        for ep in sec.get("episodes") or []:
+            if not isinstance(ep, dict):
+                continue
+            bvid = (ep.get("bvid") or "").strip()
+            if not BV_RE.match(bvid):
+                continue
+            arc = ep.get("arc") if isinstance(ep.get("arc"), dict) else {}
+            ep_page = ep.get("page") if isinstance(ep.get("page"), dict) else {}
+            duration = (
+                ep_page.get("duration")
+                or arc.get("durations")
+                or arc.get("duration")
+                or 0
+            )
+            try:
+                videos_count = max(1, int(arc.get("videos") or 1))
+            except (TypeError, ValueError):
+                videos_count = 1
+            sec_ep_count += 1
+            episodes.append({
+                "index": len(episodes) + 1,
+                "bvid": bvid,
+                "aid": ep.get("aid") or arc.get("aid"),
+                "cid": ep.get("cid") or ep_page.get("cid"),
+                "title": (ep.get("title") or arc.get("title") or bvid).strip(),
+                "duration": duration,
+                "section_id": sec_id,
+                "section_title": sec_title,
+                "videos": videos_count,
+                "is_multi_page": videos_count > 1,
+            })
+        if sec_ep_count > 0:
+            sections.append({
+                "id": sec_id,
+                "title": sec_title,
+                "type": sec.get("type", 0),
+                "episode_count": sec_ep_count,
+            })
+    if not episodes:
+        return None
+    return {
+        "id": season_id,
+        "title": (raw_season.get("title") or "").strip() or f"合集_{season_id}",
+        "mid": raw_season.get("mid"),
+        "intro": (raw_season.get("intro") or "").strip(),
+        "episode_count": len(episodes),
+        "sections": sections,
+        "episodes": episodes,
+    }
+
+
+def parse_episode_selection(spec: str | None, total: int) -> list[int]:
+    """解析合集集数选择表达式（如 'all'、'1-3,5,8'），返回去重后的 1-based 序号列表。"""
+    if total < 1:
+        raise ValueError("合集中没有可选视频")
+    raw = str(spec if spec is not None else "all").strip().lower().replace("，", ",")
+    if not raw or raw == "all":
+        return list(range(1, total + 1))
+
+    selected: list[int] = []
+    seen: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            bounds = token.split("-", 1)
+            if len(bounds) != 2 or not bounds[0].strip().isdigit() or not bounds[1].strip().isdigit():
+                raise ValueError(f"无效的集数范围: {token}（示例: 1-5,8）")
+            start, end = int(bounds[0].strip()), int(bounds[1].strip())
+            if start < 1 or end > total or start > end:
+                raise ValueError(f"集数范围 {token} 超出有效范围 (1-{total})")
+            items = range(start, end + 1)
+        elif token.isdigit():
+            num = int(token)
+            if num < 1 or num > total:
+                raise ValueError(f"集数 {num} 超出有效范围 (1-{total})")
+            items = (num,)
+        else:
+            raise ValueError(f"无效的集数选择: {token}（请使用 'all' 或类似 '1-3,5'）")
+        for num in items:
+            if num not in seen:
+                seen.add(num)
+                selected.append(num)
+    if not selected:
+        raise ValueError("未选中任何集数")
+    return selected
+
+
 def fmt_srt_time(seconds: float) -> str:
     """秒数 → SRT 时间格式 HH:MM:SS,mmm"""
     h = int(seconds // 3600)
@@ -334,6 +442,7 @@ def fetch_video_info(bvid: str, ssl_verify: bool = True,
             }
             for i, p in enumerate(pages)
         ],
+        "season": parse_ugc_season(data.get("ugc_season")),
     }
 
 
@@ -863,10 +972,13 @@ def asr_text_to_srt(text: str) -> tuple[str, str]:
 
 
 def save_output(output_dir: str, bvid: str, title: str, page_num: int,
-                srt_content: str, txt_content: str, metadata: dict):
+                srt_content: str, txt_content: str, metadata: dict,
+                folder_prefix: str = ""):
     """保存字幕文件到输出目录。"""
     safe = safe_filename(title)
-    folder = os.path.join(output_dir, f"{bvid}_p{page_num}_{safe}")
+    if folder_prefix:
+        safe = safe.strip(" .") or "untitled"
+    folder = os.path.join(output_dir, f"{folder_prefix}{bvid}_p{page_num}_{safe}")
     os.makedirs(folder, exist_ok=True)
 
     with open(os.path.join(folder, "subtitle.srt"), "w", encoding="utf-8") as f:
@@ -883,7 +995,7 @@ def save_output(output_dir: str, bvid: str, title: str, page_num: int,
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-def extract_subtitle(
+def _extract_subtitle_detailed(
     bvid: str,
     output_dir: str = "./output",
     page: int | str = 1,
@@ -899,34 +1011,20 @@ def extract_subtitle(
     use_ytdlp: bool = False,
     ssl_verify: bool = True,
     cache: Cache | None = None,
-) -> str:
-    """
-    从 B站视频提取字幕。
-
-    返回输出目录路径。
-
-    参数:
-        bvid: BV 号
-        output_dir: 输出根目录
-        page: 分P页码（1-based），或 "all" 提取所有分P
-        asr_key: 硅基流动 API Key（云端 ASR 需要）
-        asr_model: ASR 模型名（留空时按引擎取默认模型）
-        asr_provider: ASR 引擎（"auto" | "siliconflow" | "faster-whisper"）
-        asr_device: 本地 ASR 设备（"auto" | "cpu" | "cuda"）
-        asr_compute_type: 本地 ASR 计算精度（如 "default" / "int8" / "float16"）
-        asr_language: 本地 ASR 语言（"auto" 自动检测，或 "zh" / "en" / "ja" 等）
-        asr_model_dir: 本地 ASR 模型缓存目录（留空用 Hugging Face 默认缓存）
-        asr_vad_filter: 本地 ASR 是否启用 Silero VAD 过滤静音段
-        proxy: HTTP 代理地址（所有下载与 API 请求均生效，不再仅限 yt-dlp）
-        use_ytdlp: 强制使用 yt-dlp 下载音频
-        ssl_verify: 是否验证 SSL 证书
-        cache: 缓存实例
-    """
+    folder_prefix: str = "",
+    season_meta: dict | None = None,
+    info_override: dict | None = None,
+) -> dict:
+    """内部单视频提取实现，返回结构化结果列表供 extract_subtitle 与 extract_season 复用。"""
     # ── 1. 获取视频信息 ──
     run_t0 = time.perf_counter()
-    print(f"[1/5] 获取视频信息...")
-    info = fetch_video_info(bvid, ssl_verify=ssl_verify, proxy=proxy)
-    info_elapsed = time.perf_counter() - run_t0
+    if info_override is not None:
+        info = info_override
+        info_elapsed = 0.0
+    else:
+        print(f"[1/5] 获取视频信息...")
+        info = fetch_video_info(bvid, ssl_verify=ssl_verify, proxy=proxy)
+        info_elapsed = time.perf_counter() - run_t0
     print(f"  标题: {info['title'][:60]}")
     print(f"  UP主: {info['author']}  |  分P数: {len(info['pages'])}  |  耗时: {fmt_elapsed(info_elapsed)}")
 
@@ -940,6 +1038,7 @@ def extract_subtitle(
         pages = [info["pages"][page_num - 1]]
 
     results = []
+    cached_count = 0
     for p in pages:
         cid = p["cid"]
         page_num = p["page"]
@@ -949,8 +1048,9 @@ def extract_subtitle(
         # ── 检查缓存 ──
         if cache:
             cached = cache.get(bvid, cid)
-            if cached:
+            if cached and cached.get("output_dir") and os.path.isdir(cached["output_dir"]):
                 print(f"  [缓存命中] 直接使用")
+                cached_count += 1
                 results.append((cached, p))
                 continue
 
@@ -1066,7 +1166,18 @@ def extract_subtitle(
             "extractor_version": __version__,
             **extra_meta,
         }
-        out = save_output(output_dir, bvid, part_title, page_num, srt, txt, metadata)
+        if season_meta:
+            metadata["season"] = dict(season_meta)
+        out = save_output(
+            output_dir,
+            bvid,
+            part_title,
+            page_num,
+            srt,
+            txt,
+            metadata,
+            folder_prefix=folder_prefix,
+        )
         # 将 save_output 返回的真实路径写入 metadata，
         # 供下方缓存写入与收尾汇总复用，避免依赖缺键重建路径（IMP-007/IMP-022）。
         metadata["output_dir"] = out
@@ -1075,12 +1186,273 @@ def extract_subtitle(
         results.append((metadata, p))
         print(f"  ✓ 保存到: {out} (耗时 {fmt_elapsed(page_elapsed)})")
 
-    run_elapsed = time.perf_counter() - run_t0
+    run_elapsed = round(time.perf_counter() - run_t0, 2)
+    return {
+        "info": info,
+        "results": results,
+        "cached_count": cached_count,
+        "elapsed_seconds": run_elapsed,
+        "output_dir": output_dir,
+    }
+
+
+def extract_subtitle(
+    bvid: str,
+    output_dir: str = "./output",
+    page: int | str = 1,
+    asr_key: str = "",
+    asr_model: str = "",
+    asr_provider: str = DEFAULT_ASR_PROVIDER,
+    asr_device: str = LOCAL_ASR_DEFAULT_DEVICE,
+    asr_compute_type: str = LOCAL_ASR_DEFAULT_COMPUTE_TYPE,
+    asr_language: str = LOCAL_ASR_DEFAULT_LANGUAGE,
+    asr_model_dir: str | None = None,
+    asr_vad_filter: bool = True,
+    proxy: str | None = None,
+    use_ytdlp: bool = False,
+    ssl_verify: bool = True,
+    cache: Cache | None = None,
+    folder_prefix: str = "",
+    season_meta: dict | None = None,
+    info_override: dict | None = None,
+) -> str:
+    """
+    从 B站视频提取字幕。
+
+    返回输出目录路径。
+
+    参数:
+        bvid: BV 号
+        output_dir: 输出根目录
+        page: 分P页码（1-based），或 "all" 提取所有分P
+        asr_key: 硅基流动 API Key（云端 ASR 需要）
+        asr_model: ASR 模型名（留空时按引擎取默认模型）
+        asr_provider: ASR 引擎（"auto" | "siliconflow" | "faster-whisper"）
+        asr_device: 本地 ASR 设备（"auto" | "cpu" | "cuda"）
+        asr_compute_type: 本地 ASR 计算精度（如 "default" / "int8" / "float16"）
+        asr_language: 本地 ASR 语言（"auto" 自动检测，或 "zh" / "en" / "ja" 等）
+        asr_model_dir: 本地 ASR 模型缓存目录（留空用 Hugging Face 默认缓存）
+        asr_vad_filter: 本地 ASR 是否启用 Silero VAD 过滤静音段
+        proxy: HTTP 代理地址（所有下载与 API 请求均生效，不再仅限 yt-dlp）
+        use_ytdlp: 强制使用 yt-dlp 下载音频
+        ssl_verify: 是否验证 SSL 证书
+        cache: 缓存实例
+        folder_prefix: 子目录名前缀（合集模式用于保留序号）
+        season_meta: 所属合集元信息（写入 metadata.json）
+        info_override: 已查询的视频元信息（避免重复请求）
+    """
+    outcome = _extract_subtitle_detailed(
+        bvid=bvid,
+        output_dir=output_dir,
+        page=page,
+        asr_key=asr_key,
+        asr_model=asr_model,
+        asr_provider=asr_provider,
+        asr_device=asr_device,
+        asr_compute_type=asr_compute_type,
+        asr_language=asr_language,
+        asr_model_dir=asr_model_dir,
+        asr_vad_filter=asr_vad_filter,
+        proxy=proxy,
+        use_ytdlp=use_ytdlp,
+        ssl_verify=ssl_verify,
+        cache=cache,
+        folder_prefix=folder_prefix,
+        season_meta=season_meta,
+        info_override=info_override,
+    )
+    results = outcome["results"]
     print(f"\n{'='*50}")
-    print(f"完成! 共处理 {len(results)} 个分P，总耗时 {fmt_elapsed(run_elapsed)}")
+    print(f"完成! 共处理 {len(results)} 个分P，总耗时 {fmt_elapsed(outcome['elapsed_seconds'])}")
     for meta, _ in results:
         print(f"  {meta['output_dir']}")
     return output_dir
+
+
+def extract_season(
+    bvid: str,
+    output_dir: str = "./output",
+    episodes: str | list[int] = "all",
+    section: str = "",
+    page: int | str = 1,
+    asr_key: str = "",
+    asr_model: str = "",
+    asr_provider: str = DEFAULT_ASR_PROVIDER,
+    asr_device: str = LOCAL_ASR_DEFAULT_DEVICE,
+    asr_compute_type: str = LOCAL_ASR_DEFAULT_COMPUTE_TYPE,
+    asr_language: str = LOCAL_ASR_DEFAULT_LANGUAGE,
+    asr_model_dir: str | None = None,
+    asr_vad_filter: bool = True,
+    proxy: str | None = None,
+    use_ytdlp: bool = False,
+    ssl_verify: bool = True,
+    cache: Cache | None = None,
+    request_delay: float = 0.4,
+) -> dict:
+    """
+    提取视频所属合集（ugc_season）中的字幕。
+
+    单集失败会记录原因并继续处理剩余集数，结束时写出 season_manifest.json。
+    """
+    run_t0 = time.perf_counter()
+    print("[0/5] 获取视频与合集信息...")
+    seed_info = fetch_video_info(bvid, ssl_verify=ssl_verify, proxy=proxy)
+    season = seed_info.get("season")
+    if not season:
+        raise ValueError(
+            f"视频 {bvid} 不属于任何合集（ugc_season 为空），请移除 --season 按单视频/分P提取"
+        )
+
+    all_episodes = season["episodes"]
+    if section:
+        filtered = [ep for ep in all_episodes if ep["section_title"] == section]
+        if not filtered:
+            available = "、".join(s["title"] for s in season["sections"])
+            raise ValueError(f"未找到分栏「{section}」（可选: {available}）")
+        pool = filtered
+    else:
+        pool = all_episodes
+
+    if isinstance(episodes, list):
+        wanted_set = set(episodes)
+        selected = [ep for ep in pool if ep["index"] in wanted_set]
+        if not selected:
+            raise ValueError("未匹配到任何可提取的合集视频")
+    else:
+        picks = parse_episode_selection(episodes, len(pool))
+        selected = [pool[i - 1] for i in picks]
+
+    page_mode: int | str = "all" if str(page).strip().lower() == "all" else int(page)
+    if page_mode != "all" and page_mode < 1:
+        raise ValueError(f"无效的分P参数: {page}")
+
+    sdir_name = season_folder_name(season["title"], season["id"])
+    season_dir = os.path.join(output_dir, sdir_name)
+    os.makedirs(season_dir, exist_ok=True)
+    pad_width = max(2, len(str(season["episode_count"])))
+    delay = max(0.0, float(request_delay or 0.0))
+
+    print(
+        f"  合集: {season['title']} (id={season['id']})  |  "
+        f"总集数: {season['episode_count']}  |  本次提取: {len(selected)}"
+    )
+
+    manifest_episodes: list[dict] = []
+    succeeded = 0
+    cached_total = 0
+    failed = 0
+    prev_hit_cache = True
+
+    for pos, ep in enumerate(selected, 1):
+        if pos > 1 and delay > 0 and not prev_hit_cache:
+            time.sleep(delay)
+
+        ep_bvid = ep["bvid"]
+        ep_prefix = f"{ep['index']:0{pad_width}d}_"
+        season_meta = {
+            "id": season["id"],
+            "title": season["title"],
+            "index": ep["index"],
+            "episode_count": season["episode_count"],
+            "section_title": ep["section_title"],
+        }
+        print(f"\n{'='*50}")
+        print(f"[合集 {pos}/{len(selected)}] #{ep['index']} {ep_bvid} · {ep['title'][:50]}")
+        try:
+            outcome = _extract_subtitle_detailed(
+                bvid=ep_bvid,
+                output_dir=season_dir,
+                page=page_mode,
+                asr_key=asr_key,
+                asr_model=asr_model,
+                asr_provider=asr_provider,
+                asr_device=asr_device,
+                asr_compute_type=asr_compute_type,
+                asr_language=asr_language,
+                asr_model_dir=asr_model_dir,
+                asr_vad_filter=asr_vad_filter,
+                proxy=proxy,
+                use_ytdlp=use_ytdlp,
+                ssl_verify=ssl_verify,
+                cache=cache,
+                folder_prefix=ep_prefix,
+                season_meta=season_meta,
+                info_override=seed_info if ep_bvid == bvid else None,
+            )
+            ep_results = outcome["results"]
+            ep_cached = outcome["cached_count"]
+            all_cached = ep_results and ep_cached == len(ep_results)
+            prev_hit_cache = bool(all_cached)
+            if all_cached:
+                status = "cached"
+                cached_total += 1
+            else:
+                status = "ok"
+                succeeded += 1
+            rel_folders = []
+            for meta, _ in ep_results:
+                out_path = meta.get("output_dir", "")
+                try:
+                    rel_folders.append(os.path.relpath(out_path, output_dir).replace("\\", "/"))
+                except ValueError:
+                    rel_folders.append(os.path.basename(out_path))
+            manifest_episodes.append({
+                "index": ep["index"],
+                "bvid": ep_bvid,
+                "title": ep["title"],
+                "section_title": ep["section_title"],
+                "status": status,
+                "page_count": len(ep_results),
+                "folders": rel_folders,
+                "elapsed_seconds": outcome["elapsed_seconds"],
+            })
+        except Exception as e:
+            prev_hit_cache = False
+            failed += 1
+            print(f"  ✗ 本集提取失败（已跳过继续）: {e}")
+            manifest_episodes.append({
+                "index": ep["index"],
+                "bvid": ep_bvid,
+                "title": ep["title"],
+                "section_title": ep["section_title"],
+                "status": "failed",
+                "error": str(e),
+                "page_count": 0,
+                "folders": [],
+            })
+
+    total_elapsed = round(time.perf_counter() - run_t0, 2)
+    manifest = {
+        "season_id": season["id"],
+        "season_title": season["title"],
+        "seed_bvid": bvid,
+        "section": section or None,
+        "page_mode": page_mode,
+        "episode_count": season["episode_count"],
+        "selected_count": len(selected),
+        "succeeded": succeeded,
+        "cached": cached_total,
+        "failed": failed,
+        "elapsed_seconds": total_elapsed,
+        "extractor_version": __version__,
+        "episodes": manifest_episodes,
+    }
+    manifest_path = os.path.join(season_dir, "season_manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+    print(f"\n{'='*50}")
+    print(
+        f"合集处理完成: {season['title']} | 成功 {succeeded} · 缓存命中 {cached_total} · 失败 {failed} "
+        f"| 总耗时 {fmt_elapsed(total_elapsed)}"
+    )
+    print(f"清单文件: {manifest_path}")
+    if failed:
+        print("失败清单:")
+        for item in manifest_episodes:
+            if item["status"] == "failed":
+                print(f"  #{item['index']} {item['bvid']} ({item['title'][:30]}): {item.get('error', '')}")
+    return manifest
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1098,6 +1470,8 @@ def main():
   %(prog)s BV1xxXXxxXx
   %(prog)s BV1xxXXxxXx --page 2
   %(prog)s BV1xxXXxxXx --page all
+  %(prog)s BV1xxXXxxXx --season
+  %(prog)s BV1xxXXxxXx --season --episodes 1-5,8
   %(prog)s BV1xxXXxxXx --output-dir ./我的字幕
   %(prog)s BV1xxXXxxXx --asr-provider faster-whisper --asr-model small
   %(prog)s BV1xxXXxxXx --use-yt-dlp --proxy http://127.0.0.1:7890
@@ -1113,6 +1487,14 @@ def main():
                         help="输出目录 (默认: ./output)")
     parser.add_argument("-p", "--page", default="1",
                         help="分P页码 (默认: 1, 可用 'all' 提取全部分P)")
+    parser.add_argument("--season", action="store_true",
+                        help="提取该视频所属合集（ugc_season）中的视频字幕")
+    parser.add_argument("--episodes", default="all",
+                        help="合集集数选择（默认: all，支持如 '1-5,8'）")
+    parser.add_argument("--section", default="",
+                        help="合集分栏筛选（如 '正片'，留空表示全部分栏）")
+    parser.add_argument("--season-delay", type=float, default=0.4,
+                        help="合集相邻集请求间隔秒数（默认: 0.4）")
     parser.add_argument("--asr-provider", choices=ASR_PROVIDERS, default=DEFAULT_ASR_PROVIDER,
                         help="ASR 引擎: auto（有 Key 走硅基流动，否则本地 faster-whisper）/ "
                              "siliconflow / faster-whisper (默认: auto)")
@@ -1172,6 +1554,36 @@ def main():
                         print(f"    字幕: {s.get('lan_doc', s.get('lan', '?'))}")
                 else:
                     print(f"    字幕: 无 → 需要 ASR")
+            season = info.get("season")
+            if season:
+                print(f"\n所属合集: {season['title']} (id={season['id']}, 共 {season['episode_count']} 集)")
+                for ep in season["episodes"]:
+                    mp = f", {ep['videos']}P" if ep["is_multi_page"] else ""
+                    sec = f"[{ep['section_title']}] " if len(season["sections"]) > 1 else ""
+                    print(f"  #{ep['index']}: {sec}{ep['bvid']} · {ep['title'][:50]} ({ep['duration']}s{mp})")
+            return
+
+        if args.season:
+            extract_season(
+                bvid=bvid,
+                output_dir=args.output_dir,
+                episodes=args.episodes,
+                section=args.section,
+                page=args.page if args.page == "all" else int(args.page),
+                asr_key=args.asr_key,
+                asr_model=args.asr_model,
+                asr_provider=args.asr_provider,
+                asr_device=args.asr_device,
+                asr_compute_type=args.asr_compute_type,
+                asr_language=args.asr_language,
+                asr_model_dir=args.asr_model_dir or None,
+                asr_vad_filter=not args.no_asr_vad,
+                proxy=proxy,
+                use_ytdlp=args.use_ytdlp,
+                ssl_verify=ssl_verify,
+                cache=cache,
+                request_delay=args.season_delay,
+            )
             return
 
         # 提取字幕

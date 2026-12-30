@@ -43,6 +43,12 @@ BOUNDED_BV_RE = re.compile(r"(?<![a-zA-Z0-9])(BV[a-zA-Z0-9]{10})(?![a-zA-Z0-9])"
 
 MAX_REQUEST_BYTES = 64 * 1024  # 64 KB
 ALLOWED_DOWNLOAD_FILES = frozenset({"subtitle.srt", "subtitle.txt", "metadata.json"})
+SEASON_DIR_RE = re.compile(r"^.+_season\d+$")
+
+_SEASON_JOBS_LOCK = threading.Lock()
+_SEASON_JOBS: dict[str, dict[str, Any]] = {}
+_MAX_SEASON_JOBS = 16
+_SEASON_MAX_LOGS = 200
 
 STATIC_FILES: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -725,16 +731,32 @@ def start_local_asr_uninstall() -> tuple[str, dict[str, Any]]:
 
 
 def safe_resolve_output_folder(base_dir: Path, folder_name: str) -> Path:
-    """安全解析 output 目录下的直接子文件夹，防止路径穿越。"""
-    if not folder_name or folder_name in {".", ".."}:
+    """安全解析 output 目录下的结果文件夹（支持直接子目录或一层 *_season<id> 子目录），防止路径穿越。"""
+    if not isinstance(folder_name, str) or not folder_name or folder_name in {".", ".."}:
         raise ValueError("无效的目录名")
-    if "/" in folder_name or "\\" in folder_name or os.path.basename(folder_name) != folder_name:
+    if "\\" in folder_name or folder_name.startswith("/") or folder_name.endswith("/"):
         raise ValueError("无效的目录名")
-    if folder_name.startswith("."):
-        raise ValueError("不允许访问隐藏目录")
+
+    parts = folder_name.split("/")
+    if len(parts) == 1:
+        seg = parts[0]
+        if seg in {"", ".", ".."} or seg.startswith(".") or os.path.basename(seg) != seg:
+            raise ValueError("无效的目录名" if not seg.startswith(".") else "不允许访问隐藏目录")
+    elif len(parts) == 2:
+        season_seg, ep_seg = parts
+        if (
+            season_seg in {"", ".", ".."}
+            or ep_seg in {"", ".", ".."}
+            or season_seg.startswith(".")
+            or ep_seg.startswith(".")
+            or not SEASON_DIR_RE.match(season_seg)
+        ):
+            raise ValueError("无效的目录名")
+    else:
+        raise ValueError("无效的目录名")
 
     base_resolved = base_dir.resolve()
-    target = (base_resolved / folder_name).resolve()
+    target = base_resolved.joinpath(*parts).resolve()
     if os.path.commonpath([str(base_resolved), str(target)]) != str(base_resolved):
         raise ValueError("路径越界")
     if target == base_resolved or not target.is_dir():
@@ -742,7 +764,26 @@ def safe_resolve_output_folder(base_dir: Path, folder_name: str) -> Path:
     return target
 
 
-def read_result_folder(folder: Path, cached: bool = False) -> dict[str, Any]:
+def _relative_folder_key(folder: Path, base_dir: Path | None) -> str:
+    """生成用于接口回传的相对目录标识（不含本机绝对路径）。"""
+    if base_dir is not None:
+        base_resolved = base_dir.resolve()
+        folder_resolved = folder.resolve()
+        try:
+            if os.path.commonpath([str(base_resolved), str(folder_resolved)]) == str(base_resolved):
+                rel = folder_resolved.relative_to(base_resolved)
+                if len(rel.parts) in (1, 2):
+                    return rel.as_posix()
+        except ValueError:
+            pass
+    return folder.name
+
+
+def read_result_folder(
+    folder: Path,
+    cached: bool = False,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
     """读取单个字幕输出目录的 SRT、TXT 和元信息。"""
     meta_path = folder / "metadata.json"
     srt_path = folder / "subtitle.srt"
@@ -753,14 +794,14 @@ def read_result_folder(folder: Path, cached: bool = False) -> dict[str, Any]:
 
     with meta_path.open("r", encoding="utf-8") as f:
         metadata = json.load(f)
-    # 不向前端回传本机完整路径，仅保留文件夹名供预览和下载
+    # 不向前端回传本机完整路径，仅保留相对文件夹名供预览和下载
     metadata.pop("output_dir", None)
 
     srt_content = srt_path.read_text(encoding="utf-8") if srt_path.is_file() else ""
     txt_content = txt_path.read_text(encoding="utf-8") if txt_path.is_file() else ""
 
     return {
-        "folder_name": folder.name,
+        "folder_name": _relative_folder_key(folder, base_dir),
         "cached": cached,
         "metadata": metadata,
         "srt": srt_content,
@@ -773,8 +814,37 @@ def read_result_folder(folder: Path, cached: bool = False) -> dict[str, Any]:
     }
 
 
+def _history_entry_from_folder(folder_key: str, entry: Path) -> tuple[float, dict[str, Any]] | None:
+    meta_path = entry / "metadata.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        with meta_path.open("r", encoding="utf-8") as f:
+            meta = json.load(f)
+        mtime = meta_path.stat().st_mtime
+    except (OSError, json.JSONDecodeError):
+        return None
+    item: dict[str, Any] = {
+        "folder_name": folder_key,
+        "bvid": meta.get("bvid", ""),
+        "title": meta.get("title", ""),
+        "author": meta.get("author", ""),
+        "page": meta.get("page", 1),
+        "part": meta.get("part", ""),
+        "duration": meta.get("duration", 0),
+        "source": meta.get("source", ""),
+        "elapsed_seconds": meta.get("elapsed_seconds"),
+        "updated_at": mtime,
+        "has_srt": (entry / "subtitle.srt").is_file(),
+        "has_txt": (entry / "subtitle.txt").is_file(),
+    }
+    if isinstance(meta.get("season"), dict):
+        item["season"] = meta["season"]
+    return mtime, item
+
+
 def list_history(output_dir: Path) -> list[dict[str, Any]]:
-    """列出输出目录下已保存的字幕记录（按修改时间倒序）。"""
+    """列出输出目录下已保存的字幕记录（含一层 *_season<id> 合集子目录，按修改时间倒序）。"""
     if not output_dir.exists() or not output_dir.is_dir():
         return []
 
@@ -782,32 +852,17 @@ def list_history(output_dir: Path) -> list[dict[str, Any]]:
     for entry in output_dir.iterdir():
         if not entry.is_dir() or entry.name.startswith("."):
             continue
-        meta_path = entry / "metadata.json"
-        if not meta_path.is_file():
+        direct = _history_entry_from_folder(entry.name, entry)
+        if direct is not None:
+            items.append(direct)
             continue
-        try:
-            with meta_path.open("r", encoding="utf-8") as f:
-                meta = json.load(f)
-            mtime = meta_path.stat().st_mtime
-        except (OSError, json.JSONDecodeError):
-            continue
-        items.append((
-            mtime,
-            {
-                "folder_name": entry.name,
-                "bvid": meta.get("bvid", ""),
-                "title": meta.get("title", ""),
-                "author": meta.get("author", ""),
-                "page": meta.get("page", 1),
-                "part": meta.get("part", ""),
-                "duration": meta.get("duration", 0),
-                "source": meta.get("source", ""),
-                "elapsed_seconds": meta.get("elapsed_seconds"),
-                "updated_at": mtime,
-                "has_srt": (entry / "subtitle.srt").is_file(),
-                "has_txt": (entry / "subtitle.txt").is_file(),
-            },
-        ))
+        if SEASON_DIR_RE.match(entry.name):
+            for child in entry.iterdir():
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                nested = _history_entry_from_folder(f"{entry.name}/{child.name}", child)
+                if nested is not None:
+                    items.append(nested)
 
     items.sort(key=lambda pair: pair[0], reverse=True)
     return [item for _, item in items]
@@ -875,6 +930,7 @@ def query_video_details(
             "duration": info["duration"],
             "page_count": len(pages_out),
             "pages": pages_out,
+            "season": info.get("season"),
         },
     }
 
@@ -895,6 +951,10 @@ def run_extraction(
     use_ytdlp: bool = False,
     ssl_verify: bool = True,
     use_cache: bool = True,
+    save_dir: Path | None = None,
+    folder_prefix: str = "",
+    season_meta: dict[str, Any] | None = None,
+    info_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """执行字幕提取，返回结构化日志与所有分P的 SRT/TXT/元信息。"""
     parsed = parse_video_input(raw_input)
@@ -902,9 +962,13 @@ def run_extraction(
     logs: list[str] = []
 
     run_t0 = time.perf_counter()
-    logs.append(f"[1/5] 获取视频信息 ({bvid})...")
-    info = be.fetch_video_info(bvid, ssl_verify=ssl_verify, proxy=proxy)
-    info_elapsed = time.perf_counter() - run_t0
+    if info_override is not None:
+        info = info_override
+        info_elapsed = 0.0
+    else:
+        logs.append(f"[1/5] 获取视频信息 ({bvid})...")
+        info = be.fetch_video_info(bvid, ssl_verify=ssl_verify, proxy=proxy)
+        info_elapsed = time.perf_counter() - run_t0
     logs.append(
         f"标题: {info['title']} | UP主: {info['author']} | 分P数: {len(info['pages'])} "
         f"| 耗时 {be.fmt_elapsed(info_elapsed)}"
@@ -919,6 +983,8 @@ def run_extraction(
         pages = [info["pages"][page_num - 1]]
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    target_save_dir = save_dir if save_dir is not None else output_dir
+    target_save_dir.mkdir(parents=True, exist_ok=True)
     cache = be.Cache(str(output_dir / ".cache")) if use_cache else None
 
     results: list[dict[str, Any]] = []
@@ -941,7 +1007,7 @@ def run_extraction(
                     and (cached_folder / "subtitle.txt").is_file()
                 ):
                     logs.append("[缓存命中] 直接读取已保存字幕")
-                    results.append(read_result_folder(cached_folder, cached=True))
+                    results.append(read_result_folder(cached_folder, cached=True, base_dir=output_dir))
                     continue
 
         page_t0 = time.perf_counter()
@@ -1073,14 +1139,25 @@ def run_extraction(
             "extractor_version": be.__version__,
             **extra_meta,
         }
-        out_str = be.save_output(str(output_dir), bvid, part_title, page_num, srt, txt, metadata)
+        if season_meta:
+            metadata["season"] = dict(season_meta)
+        out_str = be.save_output(
+            str(target_save_dir),
+            bvid,
+            part_title,
+            page_num,
+            srt,
+            txt,
+            metadata,
+            folder_prefix=folder_prefix,
+        )
         out_path = Path(out_str).resolve()
         metadata["output_dir"] = str(out_path)
         if cache:
             with _CACHE_LOCK:
                 cache.set(bvid, cid, dict(metadata))
         logs.append(f"✓ 已保存文件夹: {out_path.name} (耗时 {be.fmt_elapsed(page_elapsed)})")
-        results.append(read_result_folder(out_path, cached=False))
+        results.append(read_result_folder(out_path, cached=False, base_dir=output_dir))
 
     run_elapsed = round(time.perf_counter() - run_t0, 2)
     logs.append(f"完成，共处理 {len(results)} 个分P，总耗时 {be.fmt_elapsed(run_elapsed)}")
@@ -1101,6 +1178,374 @@ def run_extraction(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# 合集（ugc_season）后台任务编排
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _clone_season_job(job: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "job_id": job["job_id"],
+        "state": job["state"],
+        "bvid": job["bvid"],
+        "season_id": job["season_id"],
+        "season_title": job["season_title"],
+        "total": job["total"],
+        "completed": job["completed"],
+        "succeeded": job["succeeded"],
+        "cached": job["cached"],
+        "failed": job["failed"],
+        "current_index": job["current_index"],
+        "current_bvid": job["current_bvid"],
+        "current_title": job["current_title"],
+        "elapsed_seconds": job["elapsed_seconds"],
+        "started_at": job["started_at"],
+        "finished_at": job["finished_at"],
+        "error": job["error"],
+        "episodes": [dict(ep) for ep in job["episodes"]],
+        "logs": list(job["logs"]),
+        "results": list(job["results"]),
+    }
+
+
+def _append_season_log(job: dict[str, Any], line: str) -> None:
+    logs: collections.deque[str] = job["logs"]
+    logs.append(line)
+
+
+def _select_season_episodes(
+    season: dict[str, Any],
+    episodes_param: Any,
+    section: str = "",
+) -> list[dict[str, Any]]:
+    all_episodes = season.get("episodes") or []
+    if section:
+        pool = [ep for ep in all_episodes if ep["section_title"] == section]
+        if not pool:
+            available = "、".join(s["title"] for s in season.get("sections") or [])
+            raise ValueError(f"未找到分栏「{section}」（可选: {available}）")
+    else:
+        pool = all_episodes
+
+    if isinstance(episodes_param, list):
+        wanted: set[int] = set()
+        for raw_idx in episodes_param:
+            if isinstance(raw_idx, bool):
+                raise ValueError("无效的合集集数列表")
+            try:
+                num = int(raw_idx)
+            except (TypeError, ValueError):
+                raise ValueError(f"无效的合集集数: {raw_idx}")
+            if num < 1 or num > len(all_episodes):
+                raise ValueError(f"合集集数 {num} 超出范围 (1-{len(all_episodes)})")
+            wanted.add(num)
+        selected = [ep for ep in pool if ep["index"] in wanted]
+        if not selected:
+            raise ValueError("请至少勾选 1 个合集视频")
+        return selected
+
+    spec = "all" if episodes_param is None else str(episodes_param)
+    picks = be.parse_episode_selection(spec, len(pool))
+    return [pool[i - 1] for i in picks]
+
+
+def _run_season_job_worker(
+    job_id: str,
+    seed_bvid: str,
+    seed_info: dict[str, Any],
+    season: dict[str, Any],
+    selected_episodes: list[dict[str, Any]],
+    output_dir: Path,
+    page_mode: int | str,
+    section: str,
+    extract_kwargs: dict[str, Any],
+    request_delay: float = 0.4,
+) -> None:
+    run_t0 = time.perf_counter()
+    sdir_name = be.season_folder_name(season["title"], season["id"])
+    season_dir = output_dir / sdir_name
+    pad_width = max(2, len(str(season["episode_count"])))
+    delay = max(0.0, float(request_delay or 0.0))
+    manifest_episodes: list[dict[str, Any]] = []
+    prev_hit_cache = True
+
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        season_dir.mkdir(parents=True, exist_ok=True)
+        with _SEASON_JOBS_LOCK:
+            job = _SEASON_JOBS.get(job_id)
+            if job is None:
+                return
+            _append_season_log(
+                job,
+                f"开始提取合集「{season['title']}」：共 {len(selected_episodes)} 集",
+            )
+
+        for pos, ep in enumerate(selected_episodes):
+            if pos > 0 and delay > 0 and not prev_hit_cache:
+                time.sleep(delay)
+
+            ep_bvid = ep["bvid"]
+            ep_prefix = f"{ep['index']:0{pad_width}d}_"
+            season_meta = {
+                "id": season["id"],
+                "title": season["title"],
+                "index": ep["index"],
+                "episode_count": season["episode_count"],
+                "section_title": ep["section_title"],
+            }
+            with _SEASON_JOBS_LOCK:
+                job = _SEASON_JOBS[job_id]
+                job["current_index"] = ep["index"]
+                job["current_bvid"] = ep_bvid
+                job["current_title"] = ep["title"]
+                job["episodes"][pos]["status"] = "running"
+                _append_season_log(
+                    job,
+                    f"── [{pos + 1}/{len(selected_episodes)}] #{ep['index']} {ep_bvid} · {ep['title'][:40]} ──",
+                )
+
+            try:
+                res = run_extraction(
+                    raw_input=ep_bvid,
+                    output_dir=output_dir,
+                    page=page_mode,
+                    save_dir=season_dir,
+                    folder_prefix=ep_prefix,
+                    season_meta=season_meta,
+                    info_override=seed_info if ep_bvid == seed_bvid else None,
+                    **extract_kwargs,
+                )
+                ep_results = res["results"]
+                all_cached = bool(ep_results) and all(item.get("cached") for item in ep_results)
+                prev_hit_cache = all_cached
+                ep_status = "cached" if all_cached else "ok"
+                ep_elapsed = res.get("elapsed_seconds")
+                manifest_episodes.append({
+                    "index": ep["index"],
+                    "bvid": ep_bvid,
+                    "title": ep["title"],
+                    "section_title": ep["section_title"],
+                    "status": ep_status,
+                    "page_count": len(ep_results),
+                    "folders": [item["folder_name"] for item in ep_results],
+                    "elapsed_seconds": ep_elapsed,
+                })
+                with _SEASON_JOBS_LOCK:
+                    job = _SEASON_JOBS[job_id]
+                    job["episodes"][pos]["status"] = ep_status
+                    job["episodes"][pos]["page_count"] = len(ep_results)
+                    job["episodes"][pos]["elapsed_seconds"] = ep_elapsed
+                    job["completed"] += 1
+                    if ep_status == "cached":
+                        job["cached"] += 1
+                        _append_season_log(job, f"  [缓存命中] #{ep['index']} {ep_bvid}")
+                    else:
+                        job["succeeded"] += 1
+                        _append_season_log(
+                            job,
+                            f"  ✓ 完成 #{ep['index']} {ep_bvid}（{len(ep_results)} P，耗时 {be.fmt_elapsed(ep_elapsed or 0)}）",
+                        )
+                    job["results"].extend(ep_results)
+            except Exception as e:
+                prev_hit_cache = False
+                err_msg = str(e)
+                manifest_episodes.append({
+                    "index": ep["index"],
+                    "bvid": ep_bvid,
+                    "title": ep["title"],
+                    "section_title": ep["section_title"],
+                    "status": "failed",
+                    "error": err_msg,
+                    "page_count": 0,
+                    "folders": [],
+                })
+                with _SEASON_JOBS_LOCK:
+                    job = _SEASON_JOBS[job_id]
+                    job["episodes"][pos]["status"] = "failed"
+                    job["episodes"][pos]["error"] = err_msg
+                    job["completed"] += 1
+                    job["failed"] += 1
+                    _append_season_log(job, f"  ✗ 失败 #{ep['index']} {ep_bvid}: {err_msg}")
+
+        total_elapsed = round(time.perf_counter() - run_t0, 2)
+        with _SEASON_JOBS_LOCK:
+            job = _SEASON_JOBS[job_id]
+            manifest = {
+                "season_id": season["id"],
+                "season_title": season["title"],
+                "seed_bvid": seed_bvid,
+                "section": section or None,
+                "page_mode": page_mode,
+                "episode_count": season["episode_count"],
+                "selected_count": len(selected_episodes),
+                "succeeded": job["succeeded"],
+                "cached": job["cached"],
+                "failed": job["failed"],
+                "elapsed_seconds": total_elapsed,
+                "extractor_version": be.__version__,
+                "episodes": manifest_episodes,
+            }
+            (season_dir / "season_manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            job["state"] = "completed"
+            job["current_index"] = None
+            job["current_bvid"] = ""
+            job["current_title"] = ""
+            job["elapsed_seconds"] = total_elapsed
+            job["finished_at"] = time.time()
+            _append_season_log(
+                job,
+                f"合集处理完成：成功 {job['succeeded']} · 缓存命中 {job['cached']} · 失败 {job['failed']} · 总耗时 {be.fmt_elapsed(total_elapsed)}",
+            )
+    except Exception as e:
+        total_elapsed = round(time.perf_counter() - run_t0, 2)
+        with _SEASON_JOBS_LOCK:
+            job = _SEASON_JOBS.get(job_id)
+            if job is not None:
+                job["state"] = "error"
+                job["error"] = str(e)
+                job["elapsed_seconds"] = total_elapsed
+                job["finished_at"] = time.time()
+                _append_season_log(job, f"[错误] 合集任务异常中断: {e}")
+
+
+def get_season_job_status(job_id: str) -> dict[str, Any] | None:
+    if not isinstance(job_id, str) or not job_id.strip():
+        return None
+    with _SEASON_JOBS_LOCK:
+        job = _SEASON_JOBS.get(job_id.strip())
+        return _clone_season_job(job) if job is not None else None
+
+
+def start_season_extraction(
+    raw_input: str,
+    output_dir: Path,
+    episodes: Any = "all",
+    section: str = "",
+    page_mode: int | str = 1,
+    asr_key: str = "",
+    asr_model: str = "",
+    asr_provider: str = be.DEFAULT_ASR_PROVIDER,
+    asr_device: str = be.LOCAL_ASR_DEFAULT_DEVICE,
+    asr_compute_type: str = be.LOCAL_ASR_DEFAULT_COMPUTE_TYPE,
+    asr_language: str = be.LOCAL_ASR_DEFAULT_LANGUAGE,
+    asr_model_dir: str | None = None,
+    asr_vad_filter: bool = True,
+    proxy: str | None = None,
+    use_ytdlp: bool = False,
+    ssl_verify: bool = True,
+    use_cache: bool = True,
+    request_delay: float = 0.4,
+) -> tuple[str, dict[str, Any]]:
+    """
+    校验输入并启动后台合集提取任务。
+
+    返回值: (outcome, snapshot)，outcome 为 "started" | "busy"。
+    """
+    parsed = parse_video_input(raw_input)
+    bvid = parsed["bvid"]
+    if page_mode != "all" and int(page_mode) != 1:
+        raise ValueError("合集模式下 page_mode 仅支持 '1' 或 'all'")
+
+    with _SEASON_JOBS_LOCK:
+        for existing in _SEASON_JOBS.values():
+            if existing["state"] == "running":
+                return "busy", _clone_season_job(existing)
+
+    seed_info = be.fetch_video_info(bvid, ssl_verify=ssl_verify, proxy=proxy)
+    season = seed_info.get("season")
+    if not season:
+        raise ValueError("该视频不属于任何合集（ugc_season 为空），请直接按单视频/分P提取")
+
+    section_clean = (section or "").strip()
+    selected = _select_season_episodes(season, episodes, section=section_clean)
+
+    job_id = secrets.token_urlsafe(12)
+    job: dict[str, Any] = {
+        "job_id": job_id,
+        "state": "running",
+        "bvid": bvid,
+        "season_id": season["id"],
+        "season_title": season["title"],
+        "total": len(selected),
+        "completed": 0,
+        "succeeded": 0,
+        "cached": 0,
+        "failed": 0,
+        "current_index": None,
+        "current_bvid": "",
+        "current_title": "",
+        "elapsed_seconds": None,
+        "started_at": time.time(),
+        "finished_at": None,
+        "error": "",
+        "episodes": [
+            {
+                "index": ep["index"],
+                "bvid": ep["bvid"],
+                "title": ep["title"],
+                "section_title": ep["section_title"],
+                "status": "pending",
+                "error": "",
+                "page_count": 0,
+                "elapsed_seconds": None,
+            }
+            for ep in selected
+        ],
+        "logs": collections.deque(maxlen=_SEASON_MAX_LOGS),
+        "results": [],
+    }
+    with _SEASON_JOBS_LOCK:
+        for existing in _SEASON_JOBS.values():
+            if existing["state"] == "running":
+                return "busy", _clone_season_job(existing)
+        if len(_SEASON_JOBS) >= _MAX_SEASON_JOBS:
+            oldest_done = next(
+                (k for k, v in _SEASON_JOBS.items() if v["state"] != "running"),
+                None,
+            )
+            if oldest_done is not None:
+                del _SEASON_JOBS[oldest_done]
+        _SEASON_JOBS[job_id] = job
+        snapshot = _clone_season_job(job)
+
+    extract_kwargs = {
+        "asr_key": asr_key,
+        "asr_model": asr_model,
+        "asr_provider": asr_provider,
+        "asr_device": asr_device,
+        "asr_compute_type": asr_compute_type,
+        "asr_language": asr_language,
+        "asr_model_dir": asr_model_dir,
+        "asr_vad_filter": asr_vad_filter,
+        "proxy": proxy,
+        "use_ytdlp": use_ytdlp,
+        "ssl_verify": ssl_verify,
+        "use_cache": use_cache,
+    }
+    worker = threading.Thread(
+        target=_run_season_job_worker,
+        args=(
+            job_id,
+            bvid,
+            seed_info,
+            season,
+            selected,
+            output_dir,
+            page_mode,
+            section_clean,
+            extract_kwargs,
+            request_delay,
+        ),
+        daemon=True,
+    )
+    worker.start()
+    return "started", snapshot
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # HTTP 服务
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -1118,6 +1563,41 @@ def _parse_page_param(value: Any) -> int | str:
         if num >= 1:
             return num
     raise ValueError(f"无效的分P参数: {value}（请填写正整数或 'all'）")
+
+
+def _parse_extract_options(body: dict[str, Any]) -> dict[str, Any]:
+    """解析单视频与合集提取共用的 ASR / 代理 / 缓存参数。"""
+    asr_provider = str(body.get("asr_provider") or be.DEFAULT_ASR_PROVIDER).strip().lower()
+    asr_key = (str(body.get("asr_key") or "").strip()
+               or os.environ.get("SILICONFLOW_API_KEY", "").strip())
+    asr_local_model = str(body.get("asr_local_model") or "").strip()
+    raw_asr_model = str(body.get("asr_model") or "").strip()
+    if asr_provider == "faster-whisper":
+        asr_model = asr_local_model or raw_asr_model
+    elif asr_provider == "siliconflow":
+        asr_model = raw_asr_model
+    else:
+        # auto 模式下仅当确认无云端 Key 时才采用本地下拉模型，避免误传给硅基流动
+        asr_model = raw_asr_model or (asr_local_model if not asr_key else "")
+    return {
+        "asr_key": asr_key,
+        "asr_model": asr_model,
+        "asr_provider": asr_provider,
+        "asr_device": str(body.get("asr_device") or "").strip() or be.LOCAL_ASR_DEFAULT_DEVICE,
+        "asr_compute_type": (
+            str(body.get("asr_compute_type") or "").strip()
+            or be.LOCAL_ASR_DEFAULT_COMPUTE_TYPE
+        ),
+        "asr_language": str(body.get("asr_language") or "").strip() or be.LOCAL_ASR_DEFAULT_LANGUAGE,
+        "asr_model_dir": (os.environ.get("BILI_ASR_MODEL_DIR", "").strip() or None),
+        "asr_vad_filter": _parse_bool(body.get("asr_vad_filter"), default=True),
+        "proxy": (str(body.get("proxy") or "").strip()
+                  or os.environ.get("BILI_PROXY", "").strip()
+                  or None),
+        "use_ytdlp": _parse_bool(body.get("use_ytdlp"), default=False),
+        "ssl_verify": _parse_bool(body.get("ssl_verify"), default=True),
+        "use_cache": _parse_bool(body.get("use_cache"), default=True),
+    }
 
 
 def _parse_bool(value: Any, default: bool = False) -> bool:
@@ -1253,6 +1733,15 @@ def make_handler():
                 self._send_json(HTTPStatus.OK, {"ok": True, **get_local_asr_status(refresh=refresh)})
                 return
 
+            if path == "/api/season/status":
+                job_id = qs.get("job_id", [""])[0]
+                snapshot = get_season_job_status(job_id)
+                if snapshot is None:
+                    self._send_error_json(HTTPStatus.NOT_FOUND, "未找到该合集提取任务")
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, **snapshot})
+                return
+
             if path == "/api/history":
                 token = qs.get("folder_token", [None])[0]
                 try:
@@ -1272,7 +1761,7 @@ def make_handler():
                 try:
                     out_dir = resolve_selected_dir(token)
                     folder = safe_resolve_output_folder(out_dir, folder_name)
-                    data = read_result_folder(folder, cached=False)
+                    data = read_result_folder(folder, cached=False, base_dir=out_dir)
                 except ValueError as e:
                     self._send_error_json(HTTPStatus.BAD_REQUEST, str(e))
                     return
@@ -1309,7 +1798,7 @@ def make_handler():
                     if file_name.endswith(".json")
                     else "text/plain; charset=utf-8"
                 )
-                download_name = f"{folder_name}_{file_name}"
+                download_name = f"{Path(folder_name).name}_{file_name}"
                 quoted = urllib.parse.quote(download_name)
                 ascii_fallback = file_name
                 self._send_bytes(
@@ -1454,32 +1943,7 @@ def make_handler():
 
             if path == "/api/extract":
                 raw_input = body.get("input", "")
-                asr_provider = str(body.get("asr_provider") or be.DEFAULT_ASR_PROVIDER).strip().lower()
-                asr_key = (str(body.get("asr_key") or "").strip()
-                           or os.environ.get("SILICONFLOW_API_KEY", "").strip())
-                asr_local_model = str(body.get("asr_local_model") or "").strip()
-                raw_asr_model = str(body.get("asr_model") or "").strip()
-                if asr_provider == "faster-whisper":
-                    asr_model = asr_local_model or raw_asr_model
-                elif asr_provider == "siliconflow":
-                    asr_model = raw_asr_model
-                else:
-                    # auto 模式下仅当确认无云端 Key 时才采用本地下拉模型，避免误传给硅基流动
-                    asr_model = raw_asr_model or (asr_local_model if not asr_key else "")
-                asr_device = str(body.get("asr_device") or "").strip() or be.LOCAL_ASR_DEFAULT_DEVICE
-                asr_compute_type = (
-                    str(body.get("asr_compute_type") or "").strip()
-                    or be.LOCAL_ASR_DEFAULT_COMPUTE_TYPE
-                )
-                asr_language = str(body.get("asr_language") or "").strip() or be.LOCAL_ASR_DEFAULT_LANGUAGE
-                asr_model_dir = (os.environ.get("BILI_ASR_MODEL_DIR", "").strip() or None)
-                asr_vad_filter = _parse_bool(body.get("asr_vad_filter"), default=True)
-                proxy = (str(body.get("proxy") or "").strip()
-                         or os.environ.get("BILI_PROXY", "").strip()
-                         or None)
-                use_ytdlp = _parse_bool(body.get("use_ytdlp"), default=False)
-                ssl_verify = _parse_bool(body.get("ssl_verify"), default=True)
-                use_cache = _parse_bool(body.get("use_cache"), default=True)
+                opts = _parse_extract_options(body)
                 try:
                     output_dir = resolve_selected_dir(body.get("folder_token"))
                     page = _parse_page_param(body.get("page", "1"))
@@ -1487,18 +1951,7 @@ def make_handler():
                         raw_input=raw_input,
                         output_dir=output_dir,
                         page=page,
-                        asr_key=asr_key,
-                        asr_model=asr_model,
-                        asr_provider=asr_provider,
-                        asr_device=asr_device,
-                        asr_compute_type=asr_compute_type,
-                        asr_language=asr_language,
-                        asr_model_dir=asr_model_dir,
-                        asr_vad_filter=asr_vad_filter,
-                        proxy=proxy,
-                        use_ytdlp=use_ytdlp,
-                        ssl_verify=ssl_verify,
-                        use_cache=use_cache,
+                        **opts,
                     )
                 except ValueError as e:
                     self._send_error_json(HTTPStatus.BAD_REQUEST, str(e))
@@ -1507,6 +1960,41 @@ def make_handler():
                     self._send_error_json(HTTPStatus.BAD_GATEWAY, f"字幕提取失败: {e}")
                     return
                 self._send_json(HTTPStatus.OK, {"ok": True, **data})
+                return
+
+            if path == "/api/season/extract":
+                if not self._is_same_origin():
+                    self._send_error_json(HTTPStatus.FORBIDDEN, "拒绝跨源触发合集提取")
+                    return
+                raw_input = body.get("input", "")
+                opts = _parse_extract_options(body)
+                episodes_param = body.get("episodes", "all")
+                section = str(body.get("section") or "").strip()
+                try:
+                    output_dir = resolve_selected_dir(body.get("folder_token"))
+                    page_mode = _parse_page_param(body.get("page_mode", "1"))
+                    outcome, snapshot = start_season_extraction(
+                        raw_input=raw_input,
+                        output_dir=output_dir,
+                        episodes=episodes_param,
+                        section=section,
+                        page_mode=page_mode,
+                        **opts,
+                    )
+                except ValueError as e:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(e))
+                    return
+                except Exception as e:
+                    self._send_error_json(HTTPStatus.BAD_GATEWAY, f"启动合集提取失败: {e}")
+                    return
+                if outcome == "busy":
+                    self._send_json(HTTPStatus.CONFLICT, {
+                        "ok": False,
+                        "error": "已有合集提取任务正在运行，请等待完成后重试",
+                        **snapshot,
+                    })
+                    return
+                self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "started": True, **snapshot})
                 return
 
             self._send_error_json(HTTPStatus.NOT_FOUND, "接口不存在")

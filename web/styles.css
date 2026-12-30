@@ -648,6 +648,177 @@ body {
   flex-wrap: wrap;
 }
 
+/* 合集面板 */
+.season-panel {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-strong);
+}
+
+.season-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.season-title-wrap {
+  min-width: 220px;
+  flex: 1;
+}
+
+.season-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+
+.season-section-select {
+  width: auto;
+  min-width: 140px;
+  height: 34px;
+  font-size: 12.5px;
+}
+
+.season-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.season-select-actions,
+.season-run-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.season-page-mode {
+  width: auto;
+  height: 32px;
+  font-size: 12.5px;
+  padding: 0 10px;
+}
+
+.season-episode-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.season-ep-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  cursor: pointer;
+  flex-wrap: wrap;
+}
+
+.season-ep-item:hover {
+  border-color: var(--border-strong);
+  background: #fcfdff;
+}
+
+.season-ep-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 200px;
+  flex: 1;
+}
+
+.season-ep-left input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--brand-pink);
+  flex-shrink: 0;
+}
+
+.season-ep-index {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.season-ep-title {
+  color: var(--text);
+  font-weight: 500;
+  word-break: break-word;
+}
+
+.season-ep-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.season-ep-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+/* 合集进度条 */
+.season-progress {
+  margin-top: 10px;
+  padding: 10px 13px;
+  border: 1px solid #cceaf7;
+  border-radius: var(--radius-sm);
+  background: #f6fcff;
+}
+
+.season-progress-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: #0b4a6f;
+  margin-bottom: 7px;
+  flex-wrap: wrap;
+}
+
+.season-progress-stats {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.progress-bar {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: #e4edf5;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--brand-blue) 0%, var(--brand-pink) 100%);
+  transition: width 0.25s ease;
+}
+
 /* 高级选项 */
 .advanced-box {
   margin-top: 16px;

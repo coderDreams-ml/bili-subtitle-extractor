@@ -155,6 +155,34 @@
             <span id="videoNoSubAsrTipText">检测到无字幕分P，安装本地 faster-whisper 后即可免 Key 提取（真实时间戳）。</span>
             <button type="button" class="btn btn-primary btn-sm" id="btnQuickInstallLocalAsr">一键安装本地 ASR</button>
           </div>
+          <!-- 合集面板（视频属于 ugc_season 时显示） -->
+          <div class="season-panel hidden" id="seasonPanel">
+            <div class="season-header">
+              <div class="season-title-wrap">
+                <div class="season-title-row">
+                  <span class="badge badge-pink">所属合集</span>
+                  <strong id="seasonTitle"></strong>
+                </div>
+                <div class="video-meta-line" id="seasonMetaLine"></div>
+              </div>
+              <select id="seasonSectionSelect" class="select season-section-select hidden" aria-label="筛选合集分栏"></select>
+            </div>
+            <div class="season-toolbar">
+              <div class="season-select-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="btnSeasonSelectAll">全选</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnSeasonSelectNone">全不选</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnSeasonSelectInvert">反选</button>
+              </div>
+              <div class="season-run-actions">
+                <select id="seasonPageModeSelect" class="select season-page-mode" aria-label="合集内多分P处理方式">
+                  <option value="1">多分P视频仅提 P1</option>
+                  <option value="all">多分P视频提全部分P</option>
+                </select>
+                <button type="button" class="btn btn-accent btn-sm" id="btnExtractSeason">提取所选合集</button>
+              </div>
+            </div>
+            <div class="season-episode-list" id="seasonEpisodeList"></div>
+          </div>
         </div>
 
         <!-- 高级选项 -->
@@ -302,6 +330,15 @@
 
         <!-- 状态与日志 -->
         <div class="inline-feedback hidden" id="extractFeedback" role="status" aria-live="polite"></div>
+        <div class="season-progress hidden" id="seasonProgressPanel">
+          <div class="season-progress-top">
+            <span id="seasonProgressText">准备提取合集…</span>
+            <span class="season-progress-stats" id="seasonProgressStats">0 / 0</span>
+          </div>
+          <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="seasonProgressBar">
+            <div class="progress-fill" id="seasonProgressFill"></div>
+          </div>
+        </div>
         <div class="log-panel hidden" id="logPanel">
           <div class="log-title">执行日志</div>
           <pre id="logContent"></pre>
