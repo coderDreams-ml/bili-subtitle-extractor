@@ -441,6 +441,17 @@ class TestHttpServer(unittest.TestCase):
         lang_values = [item["value"] for item in data["local_asr_languages"]]
         self.assertIn("zh-hans", lang_values)
         self.assertIn("zh-hant", lang_values)
+        self.assertEqual(data["default_asr_provider"], "faster-whisper")
+        self.assertEqual(data["default_local_asr_model"], "small")
+        self.assertEqual(data["default_local_asr_device"], "cuda")
+        self.assertEqual(data["default_local_asr_compute_type"], "float16")
+        self.assertEqual(data["default_local_asr_language"], "zh-hans")
+        self.assertFalse(data["default_local_asr_vad_filter"])
+        self.assertEqual(data["default_local_asr_batch_size"], 4)
+        self.assertIn(8, [item["value"] for item in data["local_asr_batch_sizes"]])
+        self.assertEqual(data["default_local_asr_beam_size"], 5)
+        self.assertEqual(data["default_prefetch"], 2)
+        self.assertIn(0, [item["value"] for item in data["prefetch_options"]])
         self.assertNotIn("default_output_dir", data)
         self.assertNotIn("SILICONFLOW_API_KEY", data)
         self.assertNotIn("BILI_ASR_MODEL_DIR", data)
@@ -589,6 +600,22 @@ class TestHttpServer(unittest.TestCase):
         )
         self.assertEqual(status, 400)
         self.assertFalse(json.loads(body)["ok"])
+
+        for bad_opts in (
+            {"asr_batch_size": 0},
+            {"asr_batch_size": 999},
+            {"asr_beam_size": 0},
+            {"prefetch": -1},
+            {"prefetch": 20},
+        ):
+            with self.subTest(bad_opts=bad_opts):
+                status, _, body = self._request(
+                    "POST",
+                    "/api/extract",
+                    {"input": "BV1xx411c7mD", "folder_token": self.folder_token, **bad_opts},
+                )
+                self.assertEqual(status, 400)
+                self.assertFalse(json.loads(body)["ok"])
 
     def test_extract_endpoint_routes_local_model_safely(self):
         # faster-whisper 模式优先使用 asr_local_model
@@ -1119,6 +1146,92 @@ class TestSeasonExtractionWeb(unittest.TestCase):
         self.assertEqual(dl_body.decode("utf-8"), "合集字幕正文")
         self.assertNotIn("%2F", dl_headers.get("Content-Disposition", ""))
         self.assertTrue((self.out_dir / "合集测试_season555" / "season_manifest.json").is_file())
+
+    def test_season_web_worker_prefetches_while_transcribing(self):
+        season = self._sample_season()
+        info_map = {
+            "BV1aa411c7m1": {
+                "bvid": "BV1aa411c7m1",
+                "aid": 1,
+                "title": "第一集",
+                "author": "UP",
+                "duration": 60,
+                "pages": [{"page": 1, "cid": 101, "part": "第一集", "duration": 60}],
+                "season": season,
+            },
+            "BV1bb411c7m2": {
+                "bvid": "BV1bb411c7m2",
+                "aid": 2,
+                "title": "第二集",
+                "author": "UP",
+                "duration": 80,
+                "pages": [{"page": 1, "cid": 102, "part": "第二集", "duration": 80}],
+                "season": season,
+            },
+        }
+        asr1_started = threading.Event()
+        dl2_done = threading.Event()
+
+        def fake_dl(_url, output_path, ssl_verify=True, proxy=None):
+            if "02_BV1bb411c7m2" in output_path:
+                self.assertTrue(asr1_started.wait(timeout=3.0))
+                Path(output_path).write_bytes(b"fake2")
+                dl2_done.set()
+                return
+            Path(output_path).write_bytes(b"fake1")
+
+        def fake_asr(audio_path, **kwargs):
+            self.assertEqual(kwargs.get("batch_size"), 8)
+            self.assertEqual(kwargs.get("beam_size"), 2)
+            if "01_BV1aa411c7m1" in audio_path:
+                asr1_started.set()
+                self.assertTrue(dl2_done.wait(timeout=3.0))
+                return "第一集", [{"start": 0.0, "end": 1.0, "text": "第一集"}], {"language": "zh", "batch_size": 8}
+            return "第二集", [{"start": 0.0, "end": 1.0, "text": "第二集"}], {"language": "zh", "batch_size": 8}
+
+        with (
+            mock.patch("web_app.be.fetch_video_info", side_effect=lambda bv, **_kw: info_map[bv]),
+            mock.patch("web_app.be.fetch_subtitle_list", return_value=[]),
+            mock.patch("web_app.be.check_faster_whisper", return_value=True),
+            mock.patch("web_app.be.fetch_audio_url", return_value={"url": "https://example.com/a.m4a"}),
+            mock.patch("web_app.be.download_audio_direct", side_effect=fake_dl),
+            mock.patch("web_app.be.transcribe_faster_whisper", side_effect=fake_asr),
+        ):
+            status, _, body = self._request(
+                "POST",
+                "/api/season/extract",
+                {
+                    "input": "BV1aa411c7m1",
+                    "folder_token": self.folder_token,
+                    "episodes": [1, 2],
+                    "page_mode": "1",
+                    "asr_provider": "faster-whisper",
+                    "asr_batch_size": 8,
+                    "asr_beam_size": 2,
+                    "prefetch": 2,
+                },
+            )
+            self.assertEqual(status, 202)
+            job_id = json.loads(body)["job_id"]
+
+            snap = None
+            for _ in range(100):
+                st, _, sbody = self._request("GET", f"/api/season/status?job_id={urllib.parse.quote(job_id)}")
+                self.assertEqual(st, 200)
+                snap = json.loads(sbody)
+                if snap["state"] != "running":
+                    break
+                threading.Event().wait(0.05)
+
+        self.assertTrue(dl2_done.is_set())
+        self.assertEqual(snap["state"], "completed")
+        self.assertEqual(snap["succeeded"], 2)
+        self.assertEqual(snap["failed"], 0)
+        self.assertTrue(any("[预下载]" in line for line in snap["logs"]))
+        self.assertEqual(snap["results"][0]["metadata"]["asr_batch_size"], 8)
+        temp_dir = self.out_dir / ".temp"
+        if temp_dir.is_dir():
+            self.assertEqual(list(temp_dir.iterdir()), [])
 
 
 if __name__ == "__main__":

@@ -122,7 +122,10 @@
     asrDeviceSelect: $("asrDeviceSelect"),
     asrComputeTypeSelect: $("asrComputeTypeSelect"),
     asrLanguageSelect: $("asrLanguageSelect"),
+    asrBatchSizeSelect: $("asrBatchSizeSelect"),
+    asrBeamSizeSelect: $("asrBeamSizeSelect"),
     asrVadInput: $("asrVadInput"),
+    prefetchSelect: $("prefetchSelect"),
     proxyInput: $("proxyInput"),
     proxyEnvHint: $("proxyEnvHint"),
     useCacheInput: $("useCacheInput"),
@@ -842,6 +845,9 @@
       if (parts.length > 0) badge.title = parts.join(" · ");
       els.resultMetaBar.appendChild(badge);
     }
+    if (meta.asr_batch_size && meta.asr_batch_size > 1) {
+      addBadge(`batch=${meta.asr_batch_size}`, "badge-blue");
+    }
     if (meta.subtitle_lang) {
       addText(`轨道：${meta.subtitle_lang}`);
     }
@@ -1223,6 +1229,42 @@
         els.asrLanguageSelect.value = cfg.default_local_asr_language;
       }
 
+      const populateSelect = (el, items, defaultVal) => {
+        if (!el || !Array.isArray(items) || items.length === 0) return;
+        el.textContent = "";
+        for (const item of items) {
+          const opt = document.createElement("option");
+          opt.value = String(item.value);
+          opt.textContent = item.label;
+          el.appendChild(opt);
+        }
+        if (defaultVal !== undefined && defaultVal !== null) {
+          const target = String(defaultVal);
+          if ([...el.options].some((o) => o.value === target)) {
+            el.value = target;
+          }
+        }
+      };
+      if (typeof cfg.default_local_asr_vad_filter === "boolean") {
+        els.asrVadInput.checked = cfg.default_local_asr_vad_filter;
+      }
+
+      populateSelect(
+        els.asrBatchSizeSelect,
+        cfg.local_asr_batch_sizes,
+        cfg.default_local_asr_batch_size
+      );
+      populateSelect(
+        els.asrBeamSizeSelect,
+        cfg.local_asr_beam_sizes,
+        cfg.default_local_asr_beam_size
+      );
+      populateSelect(
+        els.prefetchSelect,
+        cfg.prefetch_options,
+        cfg.default_prefetch
+      );
+
       els.ytdlpPill.textContent = cfg.ytdlp_available ? "yt-dlp 已就绪" : "yt-dlp 未安装（可选）";
       if (cfg.ytdlp_available) {
         els.ytdlpPill.classList.add("is-ok");
@@ -1486,8 +1528,11 @@
       asr_local_model: els.asrLocalModelSelect.value,
       asr_device: els.asrDeviceSelect.value,
       asr_compute_type: els.asrComputeTypeSelect.value,
-      asr_language: els.asrLanguageSelect.value || "auto",
+      asr_language: els.asrLanguageSelect.value || "zh-hans",
+      asr_batch_size: Number(els.asrBatchSizeSelect.value || 4),
+      asr_beam_size: Number(els.asrBeamSizeSelect.value || 5),
       asr_vad_filter: els.asrVadInput.checked,
+      prefetch: Number(els.prefetchSelect.value !== "" ? els.prefetchSelect.value : 2),
       proxy: els.proxyInput.value.trim(),
       use_ytdlp: els.useYtdlpInput.checked,
       ssl_verify: !els.noSslVerifyInput.checked,

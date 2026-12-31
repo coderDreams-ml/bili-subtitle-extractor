@@ -214,7 +214,7 @@
               <label for="asrProviderSelect">ASR 引擎（无字幕时使用）</label>
               <select id="asrProviderSelect" class="select">
                 <option value="auto">自动（有 Key 走硅基流动，否则本地 faster-whisper）</option>
-                <option value="faster-whisper">本地 faster-whisper（免 Key，真实时间戳）</option>
+                <option value="faster-whisper" selected>本地 faster-whisper（免 Key，真实时间戳）</option>
                 <option value="siliconflow">硅基流动 API（需 Key）</option>
               </select>
               <div class="field-subhint" id="asrProviderHint">本地模式需可选安装：pip install faster-whisper</div>
@@ -278,7 +278,7 @@
                 <select id="asrDeviceSelect" class="select">
                   <option value="auto">auto（自动）</option>
                   <option value="cpu">cpu</option>
-                  <option value="cuda">cuda（NVIDIA 显卡）</option>
+                  <option value="cuda" selected>cuda（NVIDIA 显卡）</option>
                 </select>
               </div>
               <div class="field">
@@ -286,7 +286,7 @@
                 <select id="asrComputeTypeSelect" class="select">
                   <option value="default">default（自动）</option>
                   <option value="int8">int8（CPU 推荐）</option>
-                  <option value="float16">float16（GPU 推荐）</option>
+                  <option value="float16" selected>float16（GPU 推荐）</option>
                   <option value="int8_float16">int8_float16</option>
                   <option value="float32">float32</option>
                 </select>
@@ -295,7 +295,7 @@
                 <label for="asrLanguageSelect">识别语言</label>
                 <select id="asrLanguageSelect" class="select">
                   <option value="auto">auto（自动检测）</option>
-                  <option value="zh-hans">zh-hans（简体中文 · 推荐）</option>
+                  <option value="zh-hans" selected>zh-hans（简体中文 · 推荐）</option>
                   <option value="zh-hant">zh-hant（繁体中文）</option>
                   <option value="zh">zh（中文 · 模型默认）</option>
                   <option value="en">en（英语）</option>
@@ -305,9 +305,28 @@
                 </select>
                 <div class="field-subhint">中文视频若输出繁体，请选择 zh-hans（简体中文）</div>
               </div>
-              <label class="checkbox-label">
-                <input type="checkbox" id="asrVadInput" checked>
-                <span>启用 Silero VAD 过滤静音段（减少长视频复读幻觉）</span>
+              <div class="field">
+                <label for="asrBatchSizeSelect">批处理大小（Batch Size）</label>
+                <select id="asrBatchSizeSelect" class="select">
+                  <option value="1">1（逐窗 · 最稳妥）</option>
+                  <option value="4" selected>4（GPU 省显存 · 默认）</option>
+                  <option value="8">8（GPU 推荐 · 提速明显）</option>
+                  <option value="16">16（GPU 高吞吐）</option>
+                </select>
+                <div class="field-subhint">GPU 选 4 / 8 可显著提升利用率（批处理需 VAD 切分，未勾选时自动启用）</div>
+              </div>
+              <div class="field">
+                <label for="asrBeamSizeSelect">束搜索（Beam Size）</label>
+                <select id="asrBeamSizeSelect" class="select">
+                  <option value="5" selected>5（默认高精度）</option>
+                  <option value="2">2（更快）</option>
+                  <option value="1">1（最快 · 适合批量）</option>
+                </select>
+                <div class="field-subhint">减小可减少解码开销，准确率可能微降</div>
+              </div>
+              <label class="checkbox-label field-wide">
+                <input type="checkbox" id="asrVadInput">
+                <span>启用 Silero VAD 过滤静音段（Batch Size &gt; 1 时将自动启用；完全关闭请选 Batch Size = 1）</span>
               </label>
             </div>
 
@@ -323,6 +342,15 @@
               <label class="checkbox-label">
                 <input type="checkbox" id="noSslVerifyInput">
                 <span>跳过 SSL 证书验证（不推荐）</span>
+              </label>
+              <label class="checkbox-label" title="合集或多分P时后台提前下载后续音频，与 GPU 转写并行">
+                <span>预下载并行</span>
+                <select id="prefetchSelect" class="select season-page-mode" aria-label="预下载并行队列长度">
+                  <option value="2" selected>2（推荐 · 并行预下载）</option>
+                  <option value="1">1（轻内存）</option>
+                  <option value="3">3（高缓冲）</option>
+                  <option value="0">0（关闭并行 · 串行）</option>
+                </select>
               </label>
             </div>
           </div>

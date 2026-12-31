@@ -209,7 +209,13 @@ class TestAsrProviderSelection(unittest.TestCase):
 class TestTranscribeFasterWhisper(unittest.TestCase):
     def setUp(self):
         be._WHISPER_MODELS.clear()
+        be._WHISPER_BATCHED_PIPELINES.clear()
+        be._set_pyav_needs_manual_decode(False)
+        be._set_batched_requires_vad(False)
         self.addCleanup(be._WHISPER_MODELS.clear)
+        self.addCleanup(be._WHISPER_BATCHED_PIPELINES.clear)
+        self.addCleanup(be._set_pyav_needs_manual_decode, False)
+        self.addCleanup(be._set_batched_requires_vad, False)
 
     def test_transcribe_caches_model_and_materializes_segments(self):
         created = []
@@ -428,6 +434,473 @@ class TestTranscribeFasterWhisper(unittest.TestCase):
             add_mock.assert_called_once_with(bin_dir)
             self.assertIn(fake_cookie, be._NVIDIA_DLL_HANDLES)
             self.assertTrue(os.environ["PATH"].startswith(bin_dir))
+
+    def test_batched_inference_pipeline_caching_and_fallback(self):
+        created_pipelines = []
+        batched_calls = []
+
+        class FakeSeg:
+            start = 0.0
+            end = 1.5
+            text = "批处理测试"
+
+        class FakeInfo:
+            language = "zh"
+            language_probability = 0.99
+            duration = 1.5
+
+        class FakeWhisperModel:
+            def __init__(self, model_name, **kwargs):
+                pass
+
+            def transcribe(self, audio, **kwargs):
+                return iter([FakeSeg()]), FakeInfo()
+
+        class FakeBatchedPipeline:
+            def __init__(self, model):
+                created_pipelines.append(model)
+
+            def transcribe(self, audio, **kwargs):
+                batched_calls.append((audio, kwargs))
+                return iter([FakeSeg()]), FakeInfo()
+
+        fake_mod = types.SimpleNamespace(
+            WhisperModel=FakeWhisperModel,
+            BatchedInferencePipeline=FakeBatchedPipeline,
+        )
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake_mod}):
+            txt1, _, meta1 = be.transcribe_faster_whisper(
+                "a.m4a", model_name="small", device="cpu", batch_size=8, beam_size=2
+            )
+            txt2, _, meta2 = be.transcribe_faster_whisper(
+                "b.m4a", model_name="small", device="cpu", batch_size=8, beam_size=2
+            )
+
+        self.assertEqual(len(created_pipelines), 1)
+        self.assertEqual(len(batched_calls), 2)
+        self.assertEqual(batched_calls[0][1]["batch_size"], 8)
+        self.assertEqual(batched_calls[0][1]["beam_size"], 2)
+        self.assertEqual(meta1["batch_size"], 8)
+        self.assertEqual(meta1["beam_size"], 2)
+        self.assertEqual(meta2["batch_size"], 8)
+        self.assertEqual(txt1, "批处理测试")
+        self.assertEqual(txt2, "批处理测试")
+
+        self.assertEqual(be.clear_whisper_models(), 1)
+        self.assertEqual(len(be._WHISPER_BATCHED_PIPELINES), 0)
+
+        # 旧版 faster-whisper 缺少 BatchedInferencePipeline 时应回退为 batch_size=1
+        old_mod = types.SimpleNamespace(WhisperModel=FakeWhisperModel)
+        with mock.patch.dict(sys.modules, {"faster_whisper": old_mod}):
+            txt3, _, meta3 = be.transcribe_faster_whisper(
+                "c.m4a", model_name="small", device="cpu", batch_size=8
+            )
+        self.assertEqual(txt3, "批处理测试")
+        self.assertEqual(meta3["batch_size"], 1)
+        self.assertIn("BatchedInferencePipeline", meta3["batch_fallback_warning"])
+
+    def test_metadata_errors_decodes_outside_infer_lock_and_remembers_flag(self):
+        lock_states = []
+        fake_waveform = object()
+
+        class FakeSeg:
+            start = 0.0
+            end = 1.0
+            text = "锁外解码"
+
+        class FakeInfo:
+            language = "zh"
+            language_probability = 0.99
+            duration = 1.0
+
+        class FakeWhisperModel:
+            def __init__(self, model_name, **kwargs):
+                pass
+
+            def transcribe(self, audio, **kwargs):
+                if isinstance(audio, str):
+                    raise TypeError("open() got an unexpected keyword argument 'metadata_errors'")
+                return iter([FakeSeg()]), FakeInfo()
+
+        def fake_decode(path):
+            lock_states.append((path, be._WHISPER_INFER_LOCK.locked()))
+            return fake_waveform
+
+        fake_mod = types.SimpleNamespace(WhisperModel=FakeWhisperModel)
+        with (
+            mock.patch.dict(sys.modules, {"faster_whisper": fake_mod}),
+            mock.patch.object(be, "_decode_audio_with_pyav", side_effect=fake_decode),
+        ):
+            be.transcribe_faster_whisper("first.m4a", model_name="small", device="cpu")
+            self.assertTrue(be._get_pyav_needs_manual_decode())
+            be.transcribe_faster_whisper("second.m4a", model_name="small", device="cpu")
+            # 已传入 predecoded audio_input 时不应重复解码
+            be.transcribe_faster_whisper(
+                "third.m4a", model_name="small", device="cpu", audio_input=fake_waveform
+            )
+
+        self.assertEqual(lock_states, [("first.m4a", False), ("second.m4a", False)])
+
+    def test_decode_audio_with_pyav_does_not_call_gc_collect(self):
+        class FakeResampled:
+            def to_ndarray(self):
+                return b"\x00\x00\x00\x00"
+
+        class FakeResampler:
+            def __init__(self, **kwargs):
+                pass
+
+            def resample(self, frame):
+                return [FakeResampled()] if frame is not None else []
+
+        class FakeContainer:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def decode(self, audio=0):
+                return iter([object()])
+
+        class FakeNp:
+            int16 = "int16"
+            float32 = "float32"
+
+            class _Arr:
+                def astype(self, _dtype):
+                    return self
+
+                def __truediv__(self, _val):
+                    return [0.0, 0.0]
+
+            @staticmethod
+            def frombuffer(_buf, dtype=None):
+                return FakeNp._Arr()
+
+        fake_av = types.SimpleNamespace(
+            audio=types.SimpleNamespace(resampler=types.SimpleNamespace(AudioResampler=FakeResampler)),
+            error=types.SimpleNamespace(InvalidDataError=RuntimeError),
+            open=lambda *_a, **_kw: FakeContainer(),
+        )
+        with (
+            mock.patch.dict(sys.modules, {"av": fake_av, "numpy": FakeNp()}),
+            mock.patch.object(be.gc, "collect") as gc_mock,
+        ):
+            out = be._decode_audio_with_pyav("demo.m4a")
+
+        self.assertEqual(out, [0.0, 0.0])
+        gc_mock.assert_not_called()
+
+    def test_batched_pipeline_auto_enables_vad_on_no_clip_timestamps(self):
+        vad_args = []
+
+        class FakeSeg:
+            start = 0.0
+            end = 1.0
+            text = "批处理自动VAD"
+
+        class FakeInfo:
+            language = "zh"
+            language_probability = 0.99
+            duration = 1.0
+
+        class FakeWhisperModel:
+            def __init__(self, model_name, **kwargs):
+                pass
+
+        class FakeBatchedPipeline:
+            def __init__(self, model):
+                pass
+
+            def transcribe(self, audio, **kwargs):
+                vad_args.append(kwargs["vad_filter"])
+                if not kwargs["vad_filter"]:
+                    raise RuntimeError(
+                        "No clip timestamps found. Set 'vad_filter' to True or provide 'clip_timestamps'."
+                    )
+                return iter([FakeSeg()]), FakeInfo()
+
+        fake_mod = types.SimpleNamespace(
+            WhisperModel=FakeWhisperModel,
+            BatchedInferencePipeline=FakeBatchedPipeline,
+        )
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake_mod}):
+            txt1, _, meta1 = be.transcribe_faster_whisper(
+                "ep1.m4a", model_name="small", device="cpu", batch_size=4, vad_filter=False
+            )
+            self.assertTrue(be._get_batched_requires_vad())
+            txt2, _, meta2 = be.transcribe_faster_whisper(
+                "ep2.m4a", model_name="small", device="cpu", batch_size=4, vad_filter=False
+            )
+
+        self.assertEqual(vad_args, [False, True, True])
+        self.assertEqual(txt1, "批处理自动VAD")
+        self.assertEqual(txt2, "批处理自动VAD")
+        self.assertTrue(meta1["vad_filter"])
+        self.assertTrue(meta2["vad_filter"])
+        self.assertIn("vad_filter=True", meta1["batch_fallback_warning"])
+        self.assertEqual(meta1["batch_size"], 4)
+
+
+class TestHttpRetryAndProxy(unittest.TestCase):
+    def test_http_get_retries_transient_ssl_eof(self):
+        import ssl
+        import urllib.error
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"ok-body"
+
+        calls = []
+
+        def fake_urlopen(req, timeout, ctx, proxy=None):
+            calls.append(1)
+            if len(calls) < 3:
+                raise urllib.error.URLError(
+                    ssl.SSLEOFError(8, "EOF occurred in violation of protocol (_ssl.c:1032)")
+                )
+            return FakeResp()
+
+        with (
+            mock.patch.object(be, "_urlopen", side_effect=fake_urlopen),
+            mock.patch.object(be.time, "sleep") as sleep_mock,
+        ):
+            data = be.http_get("https://api.bilibili.com/x/web-interface/view?bvid=BV1xx")
+
+        self.assertEqual(data, b"ok-body")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+    def test_http_get_does_not_retry_cert_verification_error(self):
+        import ssl
+        import urllib.error
+
+        cert_err = urllib.error.URLError(ssl.SSLCertVerificationError("bad cert"))
+        with (
+            mock.patch.object(be, "_urlopen", side_effect=cert_err) as open_mock,
+            mock.patch.object(be.time, "sleep") as sleep_mock,
+        ):
+            with self.assertRaises(urllib.error.URLError):
+                be.http_get("https://api.bilibili.com/x/web-interface/view?bvid=BV1xx")
+        self.assertEqual(open_mock.call_count, 1)
+        sleep_mock.assert_not_called()
+
+    def test_urlopen_with_proxy_uses_https_handler_instead_of_open_context(self):
+        import urllib.request
+
+        fake_opener = mock.MagicMock()
+        fake_opener.open.return_value = "resp"
+        ctx = be.build_ssl_context(True)
+        req = urllib.request.Request("https://api.bilibili.com/x/web-interface/view?bvid=BV1xx")
+        with mock.patch.object(be.urllib.request, "build_opener", return_value=fake_opener) as build_mock:
+            out = be._urlopen(req, 30, ctx, proxy="http://127.0.0.1:7897")
+
+        self.assertEqual(out, "resp")
+        handlers = build_mock.call_args.args
+        self.assertEqual(len(handlers), 2)
+        self.assertIsInstance(handlers[0], urllib.request.ProxyHandler)
+        self.assertIsInstance(handlers[1], urllib.request.HTTPSHandler)
+        fake_opener.open.assert_called_once_with(req, timeout=30)
+
+
+class TestPipelineOptionsAndPrefetch(unittest.TestCase):
+    def tearDown(self):
+        be._set_pyav_needs_manual_decode(False)
+
+    def test_parse_bounded_options(self):
+        self.assertEqual(be.parse_asr_batch_size(None), 4)
+        self.assertEqual(be.parse_asr_batch_size("8"), 8)
+        self.assertEqual(be.parse_asr_beam_size(""), 5)
+        self.assertEqual(be.parse_asr_beam_size(2), 2)
+        self.assertEqual(be.parse_prefetch(None), 2)
+        self.assertEqual(be.parse_prefetch("0"), 0)
+        for fn, bad in (
+            (be.parse_asr_batch_size, 0),
+            (be.parse_asr_batch_size, 65),
+            (be.parse_asr_batch_size, True),
+            (be.parse_asr_beam_size, 0),
+            (be.parse_asr_beam_size, 11),
+            (be.parse_prefetch, -1),
+            (be.parse_prefetch, 9),
+            (be.parse_prefetch, "abc"),
+        ):
+            with self.subTest(fn=fn.__name__, bad=bad):
+                with self.assertRaises(ValueError):
+                    fn(bad)
+
+    def test_prefetched_pipeline_overlaps_download_and_asr(self):
+        import threading
+
+        asr1_started = threading.Event()
+        dl2_finished_during_asr1 = threading.Event()
+        consumed_order = []
+
+        def produce(emit, stop_event):
+            for idx in (1, 2):
+                if idx == 2:
+                    # 等待第 1 条真正进入 ASR 之后再完成第 2 条预下载，证明二者并行
+                    self.assertTrue(asr1_started.wait(timeout=3.0))
+                emit({"idx": idx, "kind": "asr", "audio_path": None})
+                if idx == 2:
+                    dl2_finished_during_asr1.set()
+
+        def consume(item):
+            consumed_order.append(item["idx"])
+            if item["idx"] == 1:
+                asr1_started.set()
+                self.assertTrue(dl2_finished_during_asr1.wait(timeout=3.0))
+
+        be._run_prefetched_pipeline(produce, consume, prefetch=2, enable_predecode=False)
+        self.assertEqual(consumed_order, [1, 2])
+        self.assertTrue(dl2_finished_during_asr1.is_set())
+
+    def test_prefetched_pipeline_cleans_temp_files_on_consumer_error(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [os.path.join(tmp, f"ep{i}.m4a") for i in (1, 2, 3)]
+            all_created = threading.Event()
+
+            def produce(emit, stop_event):
+                for idx, path in enumerate(paths, 1):
+                    with open(path, "wb") as f:
+                        f.write(b"audio")
+                    if not emit({"idx": idx, "audio_path": path}):
+                        break
+                    if idx == 3:
+                        all_created.set()
+
+            def consume(item):
+                if item["idx"] == 1:
+                    all_created.wait(timeout=2.0)
+                    raise RuntimeError("asr failed")
+
+            with self.assertRaisesRegex(RuntimeError, "asr failed"):
+                be._run_prefetched_pipeline(produce, consume, prefetch=3, enable_predecode=False)
+
+            for p in paths:
+                self.assertFalse(os.path.exists(p), f"temp file leaked: {p}")
+
+    def test_prefetched_pipeline_predecodes_next_audio_when_needed(self):
+        import threading
+
+        be._set_pyav_needs_manual_decode(True)
+        asr1_started = threading.Event()
+        decoded2_during_asr1 = threading.Event()
+        received = {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = os.path.join(tmp, "1.m4a")
+            p2 = os.path.join(tmp, "2.m4a")
+            for p in (p1, p2):
+                with open(p, "wb") as f:
+                    f.write(b"fake")
+
+            def fake_decode(path):
+                if path == p2:
+                    self.assertTrue(asr1_started.wait(timeout=3.0))
+                    decoded2_during_asr1.set()
+                return f"wave:{os.path.basename(path)}"
+
+            def produce(emit, stop_event):
+                emit({"idx": 1, "audio_path": p1, "needs_predecode": True})
+                emit({"idx": 2, "audio_path": p2, "needs_predecode": True})
+
+            def consume(item):
+                received[item["idx"]] = (item.get("has_predecoded"), item.get("predecoded_audio"))
+                if item["idx"] == 1:
+                    asr1_started.set()
+                    self.assertTrue(decoded2_during_asr1.wait(timeout=3.0))
+
+            with mock.patch.object(be, "_decode_audio_with_pyav", side_effect=fake_decode):
+                be._run_prefetched_pipeline(produce, consume, prefetch=2, enable_predecode=True)
+
+        self.assertEqual(received[1], (True, "wave:1.m4a"))
+        self.assertEqual(received[2], (True, "wave:2.m4a"))
+        self.assertTrue(decoded2_during_asr1.is_set())
+
+    def test_extract_season_prefetches_while_transcribing_and_isolates_failure(self):
+        import threading
+
+        parsed_season = be.parse_ugc_season({
+            "id": 321,
+            "title": "并行合集",
+            "sections": [{
+                "id": 1,
+                "title": "正片",
+                "episodes": [
+                    {"bvid": "BV1aa411c7m1", "aid": 1, "cid": 101, "title": "E1", "arc": {"videos": 1, "durations": 10}},
+                    {"bvid": "BV1bb411c7m2", "aid": 2, "cid": 102, "title": "E2", "arc": {"videos": 1, "durations": 10}},
+                    {"bvid": "BV1cc411c7m3", "aid": 3, "cid": 103, "title": "E3", "arc": {"videos": 1, "durations": 10}},
+                ],
+            }],
+        })
+        info_map = {
+            ep["bvid"]: {
+                "bvid": ep["bvid"],
+                "aid": ep["aid"],
+                "title": ep["title"],
+                "author": "UP",
+                "duration": 10,
+                "pages": [{"page": 1, "cid": ep["cid"], "part": ep["title"], "duration": 10}],
+                "season": parsed_season,
+            }
+            for i, ep in enumerate(parsed_season["episodes"])
+        }
+        asr1_started = threading.Event()
+        dl2_done = threading.Event()
+
+        def fake_dl(_url, output_path, ssl_verify=True, proxy=None):
+            if "02_BV1bb411c7m2" in output_path:
+                self.assertTrue(asr1_started.wait(timeout=3.0))
+                with open(output_path, "wb") as f:
+                    f.write(b"fake2")
+                dl2_done.set()
+                return
+            with open(output_path, "wb") as f:
+                f.write(b"fake")
+
+        def fake_asr(audio_path, **kwargs):
+            if "01_BV1aa411c7m1" in audio_path:
+                asr1_started.set()
+                self.assertTrue(dl2_done.wait(timeout=3.0))
+                return "第一集文本", [{"start": 0.0, "end": 1.0, "text": "第一集文本"}], {"language": "zh"}
+            if "02_BV1bb411c7m2" in audio_path:
+                raise RuntimeError("第二集识别失败")
+            return "第三集文本", [{"start": 0.0, "end": 1.0, "text": "第三集文本"}], {"language": "zh"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(be, "fetch_video_info", side_effect=lambda bv, **_kw: info_map[bv]),
+                mock.patch.object(be, "fetch_subtitle_list", return_value=[]),
+                mock.patch.object(be, "check_faster_whisper", return_value=True),
+                mock.patch.object(be, "fetch_audio_url", return_value={"url": "https://example.com/a.m4a"}),
+                mock.patch.object(be, "download_audio_direct", side_effect=fake_dl),
+                mock.patch.object(be, "transcribe_faster_whisper", side_effect=fake_asr),
+            ):
+                manifest = be.extract_season(
+                    "BV1aa411c7m1",
+                    output_dir=tmp,
+                    episodes="all",
+                    asr_provider="faster-whisper",
+                    prefetch=2,
+                    request_delay=0.0,
+                )
+
+            self.assertTrue(dl2_done.is_set())
+            self.assertEqual(manifest["succeeded"], 2)
+            self.assertEqual(manifest["failed"], 1)
+            self.assertEqual([ep["status"] for ep in manifest["episodes"]], ["ok", "failed", "ok"])
+            temp_dir = os.path.join(tmp, be.season_folder_name("并行合集", 321), ".temp")
+            if os.path.isdir(temp_dir):
+                self.assertEqual(os.listdir(temp_dir), [])
 
 
 class TestExtractSubtitleLocalAsr(unittest.TestCase):
